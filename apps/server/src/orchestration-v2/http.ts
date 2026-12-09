@@ -9,6 +9,7 @@ import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedB
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -29,6 +30,7 @@ import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import { matchesIfNoneMatch } from "../httpConditional.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import {
   buildBoundedThreadProjection,
   decodeThreadHistoryCursor,
@@ -77,7 +79,17 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const digest = yield* Digest.Digest;
+
+    const readKeepVisibleParentSubagents = Option.match(serverSettings, {
+      onNone: () => Effect.succeed(false),
+      onSome: (service) =>
+        service.getSettings.pipe(
+          Effect.map((settings) => settings.delegationBatchSummaryEnabled === true),
+          Effect.orElseSucceed(() => false),
+        ),
+    });
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -102,6 +114,7 @@ export const layer = HttpApiBuilder.group(
         readonly compactShell: boolean;
         readonly compactIds: boolean;
       }) {
+        const keepVisibleParentSubagents = yield* readKeepVisibleParentSubagents;
         const { snapshot } = yield* loadSubscriberShellSnapshot({
           sql,
           listShellIndex: threadManagement.listActiveShellIndex(),
@@ -112,7 +125,10 @@ export const layer = HttpApiBuilder.group(
             }),
           listProjects: projectStore.listShells(),
           latestSequence: applicationEvents.latestApplicationSequence,
-          options,
+          options: {
+            ...options,
+            keepVisibleParentSubagents,
+          },
         });
         const projects = yield* enrichProjectShells(snapshot.projects);
         return {

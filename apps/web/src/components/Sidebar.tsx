@@ -240,10 +240,10 @@ import {
   resolveSidebarDropTarget,
   resolveSidebarDropVerb,
   resolveSidebarReorderableThreadKeys,
-  resolveEffectiveExpandedSubagentParents,
+  resolveEffectiveCollapsedSubagentParents,
   resolveSidebarSubagentActiveState,
-  SIDEBAR_EXPANDED_SUBAGENT_PARENTS_KEY,
-  toggleExpandedSubagentParent,
+  SIDEBAR_COLLAPSED_SUBAGENT_PARENTS_KEY,
+  toggleCollapsedSubagentParent,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   shouldNavigateAfterThreadPark,
@@ -350,8 +350,8 @@ declare module "@tanstack/react-router" {
 
 let nextFileDropNavigationId = 0;
 
-const EXPANDED_SUBAGENT_PARENTS_SCHEMA = Schema.Array(Schema.String);
-const EMPTY_EXPANDED_SUBAGENT_PARENTS: readonly string[] = [];
+const COLLAPSED_SUBAGENT_PARENTS_SCHEMA = Schema.Array(Schema.String);
+const EMPTY_COLLAPSED_SUBAGENT_PARENTS: readonly string[] = [];
 
 function sameSidebarProviderEntries(
   left: ReadonlyMap<string, SidebarProviderEntry>,
@@ -1082,10 +1082,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const storedRowLayout = useClientSettings((settings) => settings.sidebarRowLayout);
   const subagentTreeByParent = useSubagentTreeByParent(sidebarSubagentTreeEnabled);
   const subagentParentKeyByChild = useSubagentParentKeyByChild(sidebarSubagentTreeEnabled);
-  const [manualExpandedSubagentParents, setManualExpandedSubagentParents] = useLocalStorage(
-    SIDEBAR_EXPANDED_SUBAGENT_PARENTS_KEY,
-    EMPTY_EXPANDED_SUBAGENT_PARENTS,
-    EXPANDED_SUBAGENT_PARENTS_SCHEMA,
+  const [manualCollapsedSubagentParents, setManualCollapsedSubagentParents] = useLocalStorage(
+    SIDEBAR_COLLAPSED_SUBAGENT_PARENTS_KEY,
+    EMPTY_COLLAPSED_SUBAGENT_PARENTS,
+    COLLAPSED_SUBAGENT_PARENTS_SCHEMA,
   );
   const [collapsedSubagentParentsForRoute, setCollapsedSubagentParentsForRoute] = useState<{
     readonly routeKey: string;
@@ -1243,30 +1243,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeThreadKey !== null && collapsedSubagentParentsForRoute?.routeKey === routeThreadKey
       ? collapsedSubagentParentsForRoute.keys
       : undefined;
-  const effectiveExpandedSubagentParents = resolveEffectiveExpandedSubagentParents({
+  const effectiveCollapsedSubagentParents = resolveEffectiveCollapsedSubagentParents({
     enabled: sidebarSubagentTreeEnabled,
-    manualExpandedKeys: manualExpandedSubagentParents,
+    manualCollapsedKeys: manualCollapsedSubagentParents,
     routeThreadKey,
     parentKeyByChildKey: subagentParentKeyByChild,
-    suppressedKeys: suppressedSubagentRouteKeys,
+    suppressedAutoExpandKeys: suppressedSubagentRouteKeys,
   });
   const subagentActiveState = resolveSidebarSubagentActiveState({
     enabled: sidebarSubagentTreeEnabled,
     routeThreadKey,
     listedAncestorThreadKey: routeRowThreadKey,
-    expandedParentKeys: effectiveExpandedSubagentParents,
+    collapsedParentKeys: effectiveCollapsedSubagentParents,
     parentKeyByChildKey: subagentParentKeyByChild,
   });
   const toggleSubagentParentExpanded = (parentKey: string) => {
-    const currentlyExpanded = effectiveExpandedSubagentParents.has(parentKey);
+    const currentlyExpanded = !effectiveCollapsedSubagentParents.has(parentKey);
     const routeAncestors =
       routeThreadKey === null ? [] : ancestorChainKeys(routeThreadKey, subagentParentKeyByChild);
     if (currentlyExpanded) {
-      if (manualExpandedSubagentParents.includes(parentKey)) {
-        setManualExpandedSubagentParents((previous) =>
-          toggleExpandedSubagentParent(previous, parentKey),
-        );
-      }
+      setManualCollapsedSubagentParents((previous) =>
+        previous.includes(parentKey)
+          ? previous
+          : toggleCollapsedSubagentParent(previous, parentKey),
+      );
       if (routeThreadKey !== null && routeAncestors.includes(parentKey)) {
         setCollapsedSubagentParentsForRoute((previous) => {
           const keys = previous?.routeKey === routeThreadKey ? previous.keys : [];
@@ -1276,8 +1276,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         });
       }
     } else {
-      setManualExpandedSubagentParents((previous) =>
-        previous.includes(parentKey) ? previous : toggleExpandedSubagentParent(previous, parentKey),
+      setManualCollapsedSubagentParents((previous) =>
+        previous.includes(parentKey)
+          ? toggleCollapsedSubagentParent(previous, parentKey)
+          : previous,
       );
       if (routeThreadKey !== null) {
         setCollapsedSubagentParentsForRoute((previous) => {
@@ -4089,7 +4091,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const hasSubagentTree =
                         subagentNodes !== undefined && subagentNodes.length > 0;
                       const isSubagentTreeExpanded =
-                        hasSubagentTree && effectiveExpandedSubagentParents.has(threadKey);
+                        hasSubagentTree && !effectiveCollapsedSubagentParents.has(threadKey);
                       items.push(
                         <SortableThreadRow
                           key={threadKey}
@@ -4215,7 +4217,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           <SidebarSubagentTree
                             key={`subagent-tree:${threadKey}`}
                             nodes={subagentNodes}
-                            expandedKeys={effectiveExpandedSubagentParents}
+                            collapsedKeys={effectiveCollapsedSubagentParents}
                             activeThreadKey={subagentActiveState.activeSubagentRowKey}
                             onToggleExpand={toggleSubagentParentExpanded}
                             onSelectThread={navigateToThread}

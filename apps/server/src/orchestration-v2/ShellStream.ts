@@ -303,13 +303,152 @@ function hiddenChildAncestorIds(
   return ancestorIds;
 }
 
+export const DEFAULT_MAX_IDLE_SUBAGENTS_PER_VISIBLE_ROOT = 50;
+
+export interface OmitIdleSubagentShellsOptions {
+  readonly keepVisibleParentSubagents?: boolean;
+  readonly omitOlderSettled?: boolean;
+  readonly now?: DateTime.Utc;
+  readonly maxIdleSubagentsPerVisibleRoot?: number;
+}
+
+type VisibleSubagentRow = Pick<
+  OrchestrationV2ThreadShell,
+  "id" | "lineage" | "settledOverride" | "settledAt" | "pinnedAt" | "snoozedUntil"
+> & {
+  readonly archivedAt?: DateTime.Utc | null | undefined;
+  readonly deletedAt?: DateTime.Utc | null | undefined;
+  readonly updatedAt?: DateTime.Utc | undefined;
+};
+
+function visibleListedRootIds<Row extends VisibleSubagentRow>(
+  rows: ReadonlyArray<Row>,
+  facts: Pick<ShellTrimFacts, "olderSettledBeforeMs" | "remoteTaskParentIds">,
+  isLive: (row: Row) => boolean,
+  options: {
+    readonly omitOlderSettled: boolean;
+    readonly nowMs?: number | undefined;
+  },
+): ReadonlySet<string> {
+  const beforeMs = facts.olderSettledBeforeMs;
+  const visible = new Set<string>();
+  for (const row of rows) {
+    if (!isListedThreadLineage(row.lineage)) continue;
+    if (row.archivedAt != null || row.deletedAt != null) continue;
+    const snoozed =
+      row.snoozedUntil != null &&
+      (options.nowMs === undefined || DateTime.toEpochMillis(row.snoozedUntil) > options.nowMs);
+    const isOlderSettled =
+      options.omitOlderSettled &&
+      beforeMs !== undefined &&
+      isOlderSettledThreadShell(row, beforeMs) &&
+      row.pinnedAt == null &&
+      !snoozed &&
+      !isLive(row) &&
+      !facts.remoteTaskParentIds.has(row.id);
+    if (!isOlderSettled) {
+      visible.add(row.id);
+    }
+  }
+  return visible;
+}
+
+function reachesVisibleRoot<Row extends VisibleSubagentRow>(
+  row: Row,
+  byId: ReadonlyMap<string, Row>,
+  visibleRoots: ReadonlySet<string>,
+): string | null {
+  const visited = new Set<string>([row.id]);
+  let parentId: string | null = row.lineage.parentThreadId;
+  while (parentId !== null) {
+    if (visited.has(parentId)) return null;
+    visited.add(parentId);
+    const parent = byId.get(parentId);
+    if (parent === undefined || parent.archivedAt != null || parent.deletedAt != null) {
+      return null;
+    }
+    if (isListedThreadLineage(parent.lineage)) {
+      return visibleRoots.has(parent.id) ? parent.id : null;
+    }
+    if (parent.lineage.relationshipToParent !== "subagent") {
+      return null;
+    }
+    parentId = parent.lineage.parentThreadId;
+  }
+  return null;
+}
+
+function visibleParentIdleSubagentIds<Row extends VisibleSubagentRow>(
+  rows: ReadonlyArray<Row>,
+  facts: Pick<ShellTrimFacts, "olderSettledBeforeMs" | "remoteTaskParentIds">,
+  isAlwaysKept: (row: Row) => boolean,
+  isRowLive: (row: Row) => boolean,
+  options: {
+    readonly omitOlderSettled: boolean;
+    readonly nowMs?: number | undefined;
+    readonly maxIdlePerVisibleRoot: number;
+  },
+): ReadonlySet<string> {
+  if (options.maxIdlePerVisibleRoot <= 0) {
+    return new Set<string>();
+  }
+  const byId = new Map<string, Row>(rows.map((row) => [row.id, row]));
+  const visibleRoots = visibleListedRootIds(rows, facts, isRowLive, options);
+  if (visibleRoots.size === 0) {
+    return new Set<string>();
+  }
+  const candidates: Array<{
+    readonly row: Row;
+    readonly rootId: string;
+    readonly index: number;
+  }> = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (row.lineage.relationshipToParent !== "subagent") continue;
+    if (row.archivedAt != null || row.deletedAt != null) continue;
+    if (isAlwaysKept(row)) continue;
+    const rootId = reachesVisibleRoot(row, byId, visibleRoots);
+    if (rootId === null) continue;
+    candidates.push({ row, rootId, index });
+  }
+  candidates.sort((left, right) => {
+    if (left.row.updatedAt !== undefined && right.row.updatedAt !== undefined) {
+      const diff =
+        DateTime.toEpochMillis(right.row.updatedAt) - DateTime.toEpochMillis(left.row.updatedAt);
+      if (diff !== 0) return diff;
+    }
+    return right.index - left.index;
+  });
+  const kept = new Set<string>();
+  const countByRoot = new Map<string, number>();
+  for (const candidate of candidates) {
+    const count = countByRoot.get(candidate.rootId) ?? 0;
+    if (count >= options.maxIdlePerVisibleRoot) continue;
+    kept.add(candidate.row.id);
+    countByRoot.set(candidate.rootId, count + 1);
+  }
+  return kept;
+}
+
 function omitIdleSubagentShellsWith(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
-  facts: Pick<ShellTrimFacts, "remoteTaskParentIds">,
+  facts: Pick<ShellTrimFacts, "olderSettledBeforeMs" | "remoteTaskParentIds">,
+  options?: OmitIdleSubagentShellsOptions,
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
+  const isAlwaysKept = (thread: OrchestrationV2ThreadShell) =>
+    isLiveSubagentShell(thread) || facts.remoteTaskParentIds.has(thread.id);
+  const keptIdle =
+    options?.keepVisibleParentSubagents === true
+      ? visibleParentIdleSubagentIds(threads, facts, isAlwaysKept, isLiveSubagentShell, {
+          omitOlderSettled: options.omitOlderSettled === true,
+          ...(options.now === undefined ? {} : { nowMs: DateTime.toEpochMillis(options.now) }),
+          maxIdlePerVisibleRoot:
+            options.maxIdleSubagentsPerVisibleRoot ?? DEFAULT_MAX_IDLE_SUBAGENTS_PER_VISIBLE_ROOT,
+        })
+      : null;
   const kept = subagentChainIds(
     threads,
-    (thread) => isLiveSubagentShell(thread) || facts.remoteTaskParentIds.has(thread.id),
+    (thread) => isAlwaysKept(thread) || keptIdle?.has(thread.id) === true,
   );
   return threads.filter(
     (thread) => thread.lineage.relationshipToParent !== "subagent" || kept.has(thread.id),
@@ -363,8 +502,9 @@ function omitOlderSettledShellsWith(
  */
 export function omitIdleSubagentShells(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  options?: OmitIdleSubagentShellsOptions,
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
-  return omitIdleSubagentShellsWith(threads, shellTrimFacts(threads));
+  return omitIdleSubagentShellsWith(threads, shellTrimFacts(threads), options);
 }
 
 /**
@@ -387,6 +527,8 @@ export function omitOlderSettledShells(input: {
 interface ShellSubscriberOptions {
   readonly omitIdleSubagents: boolean;
   readonly omitOlderSettled: boolean;
+  readonly keepVisibleParentSubagents?: boolean;
+  readonly maxIdleSubagentsPerVisibleRoot?: number;
 }
 
 function trimShellSnapshot(
@@ -395,7 +537,16 @@ function trimShellSnapshot(
   options: ShellSubscriberOptions & { readonly now: DateTime.Utc },
 ): OrchestrationV2ShellSnapshot {
   const threads = options.omitIdleSubagents
-    ? omitIdleSubagentShellsWith(base.threads, facts)
+    ? omitIdleSubagentShellsWith(base.threads, facts, {
+        ...(options.keepVisibleParentSubagents === undefined
+          ? {}
+          : { keepVisibleParentSubagents: options.keepVisibleParentSubagents }),
+        omitOlderSettled: options.omitOlderSettled,
+        now: options.now,
+        ...(options.maxIdleSubagentsPerVisibleRoot === undefined
+          ? {}
+          : { maxIdleSubagentsPerVisibleRoot: options.maxIdleSubagentsPerVisibleRoot }),
+      })
     : base.threads;
   if (!options.omitOlderSettled) return { ...base, threads };
   const older = omitOlderSettledShellsWith(
@@ -414,9 +565,19 @@ function shellSubscriberThreadIds(
   options: ShellSubscriberOptions,
 ): ReadonlyArray<ThreadId> {
   const facts = shellTrimFacts(index);
+  const isAlwaysKept = (entry: ActiveShellIndexEntry) =>
+    !options.omitIdleSubagents || entry.mayBeLive || entry.hasRemoteTasks;
+  const keptIdleSubagentIds =
+    options.omitIdleSubagents && options.keepVisibleParentSubagents === true
+      ? visibleParentIdleSubagentIds(index, facts, isAlwaysKept, (entry) => entry.mayBeLive, {
+          omitOlderSettled: options.omitOlderSettled,
+          maxIdlePerVisibleRoot:
+            options.maxIdleSubagentsPerVisibleRoot ?? DEFAULT_MAX_IDLE_SUBAGENTS_PER_VISIBLE_ROOT,
+        })
+      : null;
   const keptSubagentIds = subagentChainIds(
     index,
-    (entry) => !options.omitIdleSubagents || entry.mayBeLive || entry.hasRemoteTasks,
+    (entry) => isAlwaysKept(entry) || keptIdleSubagentIds?.has(entry.id) === true,
   );
   const ancestorIds = hiddenChildAncestorIds(
     index.filter((entry) => keptSubagentIds.has(entry.id) || entry.lineage.sideChat === true),

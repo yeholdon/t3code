@@ -13,13 +13,14 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { PrimaryConnectionTarget } from "../connection/model.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
-import { threadKey } from "./entities.ts";
+import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   ancestorChainKeys,
   buildSubagentTree,
   buildSubagentTreeByParent,
+  subagentThreadKey,
   summarizeSubagentTreeNodes,
 } from "./subagentTree.ts";
 import { createEnvironmentThreadShellAtoms } from "./threadShell.ts";
@@ -48,10 +49,37 @@ function makeShell(
 }
 
 function keyOf(environmentId: EnvironmentId, id: string): string {
-  return threadKey({ environmentId, threadId: ThreadId.make(id) });
+  return scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(id)));
 }
 
 describe("subagentTree", () => {
+  it("keys maps and nodes with scopedThreadKey (colon-separated) matching sidebar lookups", () => {
+    const masterId = ThreadId.make("thread:project:1:master");
+    const childId = ThreadId.make("thread:subagent:abc");
+    const master = makeShell(localEnvId, masterId);
+    const child = makeShell(localEnvId, childId, {
+      lineage: {
+        rootThreadId: masterId,
+        parentThreadId: masterId,
+        relationshipToParent: "subagent",
+      },
+    });
+    const expectedMasterKey = scopedThreadKey(scopeThreadRef(localEnvId, masterId));
+    const expectedChildKey = scopedThreadKey(scopeThreadRef(localEnvId, childId));
+
+    expect(subagentThreadKey(localEnvId, masterId)).toBe(expectedMasterKey);
+    expect(expectedMasterKey).toBe(`${localEnvId}:${masterId}`);
+    expect(expectedMasterKey.includes("\u0000")).toBe(false);
+
+    const { treeByParent, parentKeyByChild } = buildSubagentTree([master, child]);
+    expect([...treeByParent.keys()]).toEqual([expectedMasterKey]);
+    const nodes = treeByParent.get(expectedMasterKey);
+    expect(nodes).toHaveLength(1);
+    expect(nodes?.[0]?.key).toBe(expectedChildKey);
+    expect(nodes?.[0]?.parentKey).toBe(expectedMasterKey);
+    expect(parentKeyByChild.get(expectedChildKey)).toBe(expectedMasterKey);
+  });
+
   it("groups local subagents under their parent sorted stably by createdAt ascending", () => {
     const master = makeShell(localEnvId, "master");
     const later = makeShell(localEnvId, "child-later", {

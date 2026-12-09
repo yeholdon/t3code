@@ -1600,6 +1600,31 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
     assert.deepEqual(withoutOld?.olderSettled?.counts, [
       { projectId: ProjectId.make("project"), count: 3 },
     ]);
+
+    // When delegationBatchSummaryEnabled is enabled, completed/idle subagents under visible
+    // parents stay in the trimmed shell snapshot while dormant chains under older-settled roots
+    // remain omitted.
+    const withVisibleSubagents = yield* firstSnapshot({
+      omitIdleSubagents: true,
+      omitOlderSettled: true,
+    }).pipe(Effect.provide(ServerSettings.layerTest({ delegationBatchSummaryEnabled: true })));
+    assert.deepEqual(
+      withVisibleSubagents?.threads.map((thread) => thread.id),
+      [
+        "parent",
+        "idle",
+        "live",
+        ...recent,
+        "remote-parent",
+        "remote-child-parent",
+        "chain-middle",
+        "chain-leaf",
+        "nested-root",
+      ],
+    );
+    assert.deepEqual(withVisibleSubagents?.olderSettled?.counts, [
+      { projectId: ProjectId.make("project"), count: 3 },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 

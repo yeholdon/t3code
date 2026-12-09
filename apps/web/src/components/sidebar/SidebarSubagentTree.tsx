@@ -106,7 +106,7 @@ export function resolveSubagentStatusPresentation(
 
 export interface SidebarSubagentTreeProps {
   readonly nodes: ReadonlyArray<SubagentTreeNode>;
-  readonly expandedKeys: ReadonlySet<string>;
+  readonly collapsedKeys: ReadonlySet<string>;
   readonly activeThreadKey: string | null;
   readonly onToggleExpand: (threadKey: string) => void;
   readonly onSelectThread: (threadRef: ScopedThreadRef) => void;
@@ -115,7 +115,7 @@ export interface SidebarSubagentTreeProps {
 
 function SubagentTreeBranch(props: {
   readonly nodes: ReadonlyArray<SubagentTreeNode>;
-  readonly expandedKeys: ReadonlySet<string>;
+  readonly collapsedKeys: ReadonlySet<string>;
   readonly activeThreadKey: string | null;
   readonly onToggleExpand: (threadKey: string) => void;
   readonly onSelectThread: (threadRef: ScopedThreadRef) => void;
@@ -131,7 +131,7 @@ function SubagentTreeBranch(props: {
     >
       {props.nodes.map((node) => {
         const hasChildren = node.children.length > 0;
-        const isExpanded = hasChildren && props.expandedKeys.has(node.key);
+        const isExpanded = hasChildren && !props.collapsedKeys.has(node.key);
         const isActive = props.activeThreadKey === node.key;
         const status = resolveSubagentStatusPresentation(node.thread, messages);
         const title = node.thread.title.trim() || gt`Untitled subagent`;
@@ -211,7 +211,7 @@ function SubagentTreeBranch(props: {
             {isExpanded ? (
               <SubagentTreeBranch
                 nodes={node.children}
-                expandedKeys={props.expandedKeys}
+                collapsedKeys={props.collapsedKeys}
                 activeThreadKey={props.activeThreadKey}
                 onToggleExpand={props.onToggleExpand}
                 onSelectThread={props.onSelectThread}
@@ -235,7 +235,7 @@ export const SidebarSubagentTree = memo(function SidebarSubagentTree(
     <li role="presentation" data-testid="sidebar-subagent-tree" className="list-none">
       <SubagentTreeBranch
         nodes={props.nodes}
-        expandedKeys={props.expandedKeys}
+        collapsedKeys={props.collapsedKeys}
         activeThreadKey={props.activeThreadKey}
         onToggleExpand={props.onToggleExpand}
         onSelectThread={props.onSelectThread}

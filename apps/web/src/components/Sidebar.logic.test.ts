@@ -31,9 +31,11 @@ import {
   type SidebarListMarker,
   type SidebarSection,
   resolveSidebarDropVerb,
-  resolveEffectiveExpandedSubagentParents,
+  MAX_COLLAPSED_SUBAGENT_PARENTS,
+  resolveEffectiveCollapsedSubagentParents,
   resolveSidebarSubagentActiveState,
-  toggleExpandedSubagentParent,
+  SIDEBAR_COLLAPSED_SUBAGENT_PARENTS_KEY,
+  toggleCollapsedSubagentParent,
   groupSidebarThreadsByProject,
   threadGroupDestinations,
   withoutRemovedCheckout,
@@ -1013,106 +1015,134 @@ describe("resolveScopedNewThreadProjectRef", () => {
 });
 
 describe("sidebar subagent tree state and active highlight", () => {
+  const masterKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, ThreadId.make("master")));
+  const childKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, ThreadId.make("child")));
+  const grandchildKey = scopedThreadKey(
+    scopeThreadRef(localEnvironmentId, ThreadId.make("grandchild")),
+  );
+  const otherKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, ThreadId.make("other")));
   const parentMap = new Map<string, string>([
-    ["env:child", "env:master"],
-    ["env:grandchild", "env:child"],
+    [childKey, masterKey],
+    [grandchildKey, childKey],
   ]);
 
-  it("toggles manual expanded parent keys and enforces the max entry cap", () => {
-    expect(toggleExpandedSubagentParent([], "env:master")).toEqual(["env:master"]);
-    expect(toggleExpandedSubagentParent(["env:master", "env:other"], "env:master")).toEqual([
-      "env:other",
-    ]);
-    expect(toggleExpandedSubagentParent(["a", "b", "c"], "d", 3)).toEqual(["b", "c", "d"]);
+  it("toggles manual collapsed parent keys and enforces the max entry cap", () => {
+    expect(SIDEBAR_COLLAPSED_SUBAGENT_PARENTS_KEY).toBe(
+      "t3code:sidebar:collapsed-subagent-parents",
+    );
+    expect(MAX_COLLAPSED_SUBAGENT_PARENTS).toBe(200);
+    expect(toggleCollapsedSubagentParent([], masterKey)).toEqual([masterKey]);
+    expect(toggleCollapsedSubagentParent([masterKey, otherKey], masterKey)).toEqual([otherKey]);
+    expect(toggleCollapsedSubagentParent(["a", "b", "c"], "d", 3)).toEqual(["b", "c", "d"]);
+  });
+
+  it("expands subagent trees by default when enabled and respects manual collapses", () => {
+    const defaultCollapsed = resolveEffectiveCollapsedSubagentParents({
+      enabled: true,
+      manualCollapsedKeys: [],
+      routeThreadKey: masterKey,
+      parentKeyByChildKey: parentMap,
+    });
+    expect(defaultCollapsed.size).toBe(0);
+
+    const manuallyCollapsed = resolveEffectiveCollapsedSubagentParents({
+      enabled: true,
+      manualCollapsedKeys: [masterKey],
+      routeThreadKey: otherKey,
+      parentKeyByChildKey: parentMap,
+    });
+    expect(manuallyCollapsed.has(masterKey)).toBe(true);
   });
 
   it("preserves legacy behavior when sidebarSubagentTreeEnabled is false", () => {
-    const expanded = resolveEffectiveExpandedSubagentParents({
+    const collapsed = resolveEffectiveCollapsedSubagentParents({
       enabled: false,
-      manualExpandedKeys: ["env:master", "env:child"],
-      routeThreadKey: "env:grandchild",
+      manualCollapsedKeys: [masterKey, childKey],
+      routeThreadKey: grandchildKey,
       parentKeyByChildKey: parentMap,
     });
-    expect(expanded.size).toBe(0);
+    expect(collapsed.size).toBe(0);
 
     expect(
       resolveSidebarSubagentActiveState({
         enabled: false,
-        routeThreadKey: "env:grandchild",
-        listedAncestorThreadKey: "env:master",
-        expandedParentKeys: new Set(["env:master", "env:child"]),
+        routeThreadKey: grandchildKey,
+        listedAncestorThreadKey: masterKey,
+        collapsedParentKeys: new Set(),
         parentKeyByChildKey: parentMap,
       }),
     ).toEqual({
-      activeParentRowKey: "env:master",
+      activeParentRowKey: masterKey,
       activeSubagentRowKey: null,
     });
   });
 
-  it("auto-expands the full ancestor chain for the routed subagent and highlights the subagent row", () => {
-    const expanded = resolveEffectiveExpandedSubagentParents({
+  it("temporarily auto-expands collapsed ancestor chains for the routed subagent and highlights the subagent row", () => {
+    const collapsed = resolveEffectiveCollapsedSubagentParents({
       enabled: true,
-      manualExpandedKeys: [],
-      routeThreadKey: "env:grandchild",
+      manualCollapsedKeys: [masterKey, childKey, otherKey],
+      routeThreadKey: grandchildKey,
       parentKeyByChildKey: parentMap,
     });
-    expect([...expanded]).toEqual(["env:child", "env:master"]);
+    expect(collapsed.has(masterKey)).toBe(false);
+    expect(collapsed.has(childKey)).toBe(false);
+    expect(collapsed.has(otherKey)).toBe(true);
 
     expect(
       resolveSidebarSubagentActiveState({
         enabled: true,
-        routeThreadKey: "env:grandchild",
-        listedAncestorThreadKey: "env:master",
-        expandedParentKeys: expanded,
+        routeThreadKey: grandchildKey,
+        listedAncestorThreadKey: masterKey,
+        collapsedParentKeys: collapsed,
         parentKeyByChildKey: parentMap,
       }),
     ).toEqual({
       activeParentRowKey: null,
-      activeSubagentRowKey: "env:grandchild",
+      activeSubagentRowKey: grandchildKey,
     });
   });
 
-  it("falls back to highlighting the top-level parent row when any ancestor is collapsed", () => {
-    const collapsedIntermediate = resolveEffectiveExpandedSubagentParents({
+  it("falls back to highlighting the top-level parent row when any ancestor is collapsed for the route", () => {
+    const collapsedIntermediate = resolveEffectiveCollapsedSubagentParents({
       enabled: true,
-      manualExpandedKeys: ["env:master"],
-      routeThreadKey: "env:grandchild",
+      manualCollapsedKeys: [childKey],
+      routeThreadKey: grandchildKey,
       parentKeyByChildKey: parentMap,
-      suppressedKeys: ["env:child"],
+      suppressedAutoExpandKeys: [childKey],
     });
-    expect(collapsedIntermediate.has("env:master")).toBe(true);
-    expect(collapsedIntermediate.has("env:child")).toBe(false);
+    expect(collapsedIntermediate.has(masterKey)).toBe(false);
+    expect(collapsedIntermediate.has(childKey)).toBe(true);
 
     expect(
       resolveSidebarSubagentActiveState({
         enabled: true,
-        routeThreadKey: "env:grandchild",
-        listedAncestorThreadKey: "env:master",
-        expandedParentKeys: collapsedIntermediate,
+        routeThreadKey: grandchildKey,
+        listedAncestorThreadKey: masterKey,
+        collapsedParentKeys: collapsedIntermediate,
         parentKeyByChildKey: parentMap,
       }),
     ).toEqual({
-      activeParentRowKey: "env:master",
+      activeParentRowKey: masterKey,
       activeSubagentRowKey: null,
     });
 
-    const collapsedRoot = resolveEffectiveExpandedSubagentParents({
+    const collapsedRoot = resolveEffectiveCollapsedSubagentParents({
       enabled: true,
-      manualExpandedKeys: [],
-      routeThreadKey: "env:grandchild",
+      manualCollapsedKeys: [masterKey],
+      routeThreadKey: grandchildKey,
       parentKeyByChildKey: parentMap,
-      suppressedKeys: ["env:master"],
+      suppressedAutoExpandKeys: [masterKey],
     });
     expect(
       resolveSidebarSubagentActiveState({
         enabled: true,
-        routeThreadKey: "env:grandchild",
-        listedAncestorThreadKey: "env:master",
-        expandedParentKeys: collapsedRoot,
+        routeThreadKey: grandchildKey,
+        listedAncestorThreadKey: masterKey,
+        collapsedParentKeys: collapsedRoot,
         parentKeyByChildKey: parentMap,
       }),
     ).toEqual({
-      activeParentRowKey: "env:master",
+      activeParentRowKey: masterKey,
       activeSubagentRowKey: null,
     });
   });
@@ -1121,13 +1151,13 @@ describe("sidebar subagent tree state and active highlight", () => {
     expect(
       resolveSidebarSubagentActiveState({
         enabled: true,
-        routeThreadKey: "env:master",
-        listedAncestorThreadKey: "env:master",
-        expandedParentKeys: new Set(["env:master"]),
+        routeThreadKey: masterKey,
+        listedAncestorThreadKey: masterKey,
+        collapsedParentKeys: new Set(),
         parentKeyByChildKey: parentMap,
       }),
     ).toEqual({
-      activeParentRowKey: "env:master",
+      activeParentRowKey: masterKey,
       activeSubagentRowKey: null,
     });
   });

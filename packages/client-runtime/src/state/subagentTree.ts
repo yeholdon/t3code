@@ -1,7 +1,18 @@
-import { threadKey } from "./entities.ts";
+import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 
 export const DEFAULT_SUBAGENT_TREE_MAX_DEPTH = 4;
+
+/**
+ * Canonical key for a thread in the subagent tree. Must match the keys the web
+ * sidebar computes via `scopedThreadKey(scopeThreadRef(...))`.
+ */
+export function subagentThreadKey(
+  environmentId: Parameters<typeof scopeThreadRef>[0],
+  threadId: Parameters<typeof scopeThreadRef>[1],
+): string {
+  return scopedThreadKey(scopeThreadRef(environmentId, threadId));
+}
 
 export interface SubagentTreeRollup {
   readonly totalCount: number;
@@ -73,16 +84,10 @@ function resolveSubagentParentKey(
     if (thread.lineage.parentThreadId === null) {
       return null;
     }
-    return threadKey({
-      environmentId: thread.environmentId,
-      threadId: thread.lineage.parentThreadId,
-    });
+    return subagentThreadKey(thread.environmentId, thread.lineage.parentThreadId);
   }
   if (thread.delegatedFrom != null) {
-    return threadKey({
-      environmentId: thread.delegatedFrom.environmentId,
-      threadId: thread.delegatedFrom.threadId,
-    });
+    return subagentThreadKey(thread.delegatedFrom.environmentId, thread.delegatedFrom.threadId);
   }
   return null;
 }
@@ -99,8 +104,8 @@ function compareSubagentSiblings(
   if (left.createdAt !== right.createdAt) {
     return left.createdAt < right.createdAt ? -1 : 1;
   }
-  return threadKey({ environmentId: left.environmentId, threadId: left.id }).localeCompare(
-    threadKey({ environmentId: right.environmentId, threadId: right.id }),
+  return subagentThreadKey(left.environmentId, left.id).localeCompare(
+    subagentThreadKey(right.environmentId, right.id),
   );
 }
 
@@ -147,10 +152,7 @@ export function buildSubagentTree(
   const unarchivedByKey = new Map<string, EnvironmentThreadShell>();
   for (const thread of threads) {
     if (thread.archivedAt !== null) continue;
-    unarchivedByKey.set(
-      threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
-      thread,
-    );
+    unarchivedByKey.set(subagentThreadKey(thread.environmentId, thread.id), thread);
   }
 
   const childrenByParent = new Map<string, EnvironmentThreadShell[]>();
@@ -198,7 +200,7 @@ export function buildSubagentTree(
     }
     const nodes: SubagentTreeNode[] = [];
     for (const child of rawChildren) {
-      const childKey = threadKey({ environmentId: child.environmentId, threadId: child.id });
+      const childKey = subagentThreadKey(child.environmentId, child.id);
       if (visited.has(childKey)) {
         continue;
       }

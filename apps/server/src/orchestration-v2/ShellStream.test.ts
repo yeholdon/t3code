@@ -212,6 +212,114 @@ describe("omitIdleSubagentShells", () => {
       "grandchild",
     ]);
   });
+
+  it("keeps completed subagents under unarchived visible parents while still dropping archived, deleted, orphan, and older-settled subagents when opted in", () => {
+    const rootRow = (id: string, overrides: Partial<OrchestrationV2ThreadShell> = {}) =>
+      shellFixture({
+        id: ThreadId.make(id),
+        lineage: {
+          parentThreadId: null,
+          relationshipToParent: null,
+          rootThreadId: ThreadId.make(id),
+        },
+        status: "idle",
+        activityRunStatus: null,
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks: [],
+        ...overrides,
+      });
+    const childRow = (
+      id: string,
+      parent: string,
+      root: string,
+      overrides: Partial<OrchestrationV2ThreadShell> = {},
+    ) =>
+      shellFixture({
+        id: ThreadId.make(id),
+        lineage: {
+          parentThreadId: ThreadId.make(parent),
+          relationshipToParent: "subagent",
+          rootThreadId: ThreadId.make(root),
+        },
+        status: "idle",
+        activityRunStatus: null,
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks: [],
+        ...overrides,
+      });
+
+    const threads = [
+      rootRow("visible-root"),
+      childRow("snake-dev", "visible-root", "visible-root", {
+        updatedAt: DateTime.makeUnsafe(2_000),
+      }),
+      childRow("brick-dev", "visible-root", "visible-root", {
+        updatedAt: DateTime.makeUnsafe(3_000),
+      }),
+      childRow("nested-child", "snake-dev", "visible-root", {
+        updatedAt: DateTime.makeUnsafe(4_000),
+      }),
+      childRow("archived-child", "visible-root", "visible-root", {
+        archivedAt: DateTime.makeUnsafe(5_000),
+      }),
+      rootRow("archived-root", { archivedAt: DateTime.makeUnsafe(1_000) }),
+      childRow("under-archived-root", "archived-root", "archived-root"),
+      childRow("orphan-child", "missing-parent", "missing-parent"),
+      ...Array.from({ length: 25 }, (_, index) =>
+        rootRow(`recent-settled-${index}`, {
+          settledOverride: "settled",
+          settledAt: DateTime.makeUnsafe(100_000 - index * 1_000),
+        }),
+      ),
+      rootRow("older-settled-root", {
+        settledOverride: "settled",
+        settledAt: DateTime.makeUnsafe(1_000),
+      }),
+      childRow("under-older-settled", "older-settled-root", "older-settled-root"),
+    ];
+
+    const keptIds = omitIdleSubagentShells(threads, {
+      keepVisibleParentSubagents: true,
+      omitOlderSettled: true,
+      now: DateTime.makeUnsafe(200_000),
+    }).map((thread) => thread.id);
+
+    expect(keptIds).toContain("visible-root");
+    expect(keptIds).toContain("snake-dev");
+    expect(keptIds).toContain("brick-dev");
+    expect(keptIds).toContain("nested-child");
+    expect(keptIds).not.toContain("archived-child");
+    expect(keptIds).not.toContain("under-archived-root");
+    expect(keptIds).not.toContain("orphan-child");
+    expect(keptIds).not.toContain("under-older-settled");
+  });
+
+  it("caps idle subagents kept per visible root to the newest entries while keeping live subagents and nested ancestors", () => {
+    const threads = [
+      row("root", null),
+      row("old-idle", "root", { updatedAt: DateTime.makeUnsafe(1_000) }),
+      row("middle-ancestor", "root", { updatedAt: DateTime.makeUnsafe(2_000) }),
+      row("recent-idle-1", "root", { updatedAt: DateTime.makeUnsafe(3_000) }),
+      row("recent-grandchild", "middle-ancestor", { updatedAt: DateTime.makeUnsafe(4_000) }),
+      row("live-child", "root", {
+        updatedAt: DateTime.makeUnsafe(500),
+        activityRunStatus: "running",
+      }),
+    ];
+
+    const keptIds = omitIdleSubagentShells(threads, {
+      keepVisibleParentSubagents: true,
+      maxIdleSubagentsPerVisibleRoot: 2,
+    }).map((thread) => thread.id);
+
+    expect(keptIds).toEqual([
+      "root",
+      "middle-ancestor",
+      "recent-idle-1",
+      "recent-grandchild",
+      "live-child",
+    ]);
+  });
 });
 
 describe("guardShellChains", () => {

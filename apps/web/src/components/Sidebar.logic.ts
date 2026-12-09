@@ -1537,50 +1537,52 @@ export function threadGroupDestinations(input: {
   }));
 }
 
-export const SIDEBAR_EXPANDED_SUBAGENT_PARENTS_KEY = "t3code:sidebar:expanded-subagent-parents";
-export const MAX_EXPANDED_SUBAGENT_PARENTS = 200;
+export const SIDEBAR_COLLAPSED_SUBAGENT_PARENTS_KEY = "t3code:sidebar:collapsed-subagent-parents";
+export const MAX_COLLAPSED_SUBAGENT_PARENTS = 200;
 
-const EMPTY_EXPANDED_SUBAGENT_SET: ReadonlySet<string> = new Set();
+const EMPTY_COLLAPSED_SUBAGENT_SET: ReadonlySet<string> = new Set();
 
-export function toggleExpandedSubagentParent(
-  expandedKeys: readonly string[],
+export function toggleCollapsedSubagentParent(
+  collapsedKeys: readonly string[],
   parentKey: string,
-  maxEntries: number = MAX_EXPANDED_SUBAGENT_PARENTS,
+  maxEntries: number = MAX_COLLAPSED_SUBAGENT_PARENTS,
 ): string[] {
-  if (expandedKeys.includes(parentKey)) {
-    return expandedKeys.filter((key) => key !== parentKey);
+  if (collapsedKeys.includes(parentKey)) {
+    return collapsedKeys.filter((key) => key !== parentKey);
   }
-  const next = [...expandedKeys, parentKey];
+  const next = [...collapsedKeys, parentKey];
   if (maxEntries <= 0) return [];
   return next.length > maxEntries ? next.slice(next.length - maxEntries) : next;
 }
 
-export function resolveEffectiveExpandedSubagentParents(input: {
+/**
+ * Resolves the set of subagent parent keys that should render collapsed.
+ * Subagent trees are expanded by default; manual collapses persist in
+ * localStorage, while routing to a descendant temporarily auto-expands its
+ * collapsed ancestor chain unless explicitly re-collapsed for that route.
+ */
+export function resolveEffectiveCollapsedSubagentParents(input: {
   readonly enabled: boolean;
-  readonly manualExpandedKeys: ReadonlyArray<string>;
+  readonly manualCollapsedKeys: ReadonlyArray<string>;
   readonly routeThreadKey: string | null;
   readonly parentKeyByChildKey: ReadonlyMap<string, string>;
-  readonly suppressedKeys?: ReadonlyArray<string> | undefined;
+  readonly suppressedAutoExpandKeys?: ReadonlyArray<string> | undefined;
 }): ReadonlySet<string> {
-  if (!input.enabled) {
-    return EMPTY_EXPANDED_SUBAGENT_SET;
+  if (!input.enabled || input.manualCollapsedKeys.length === 0) {
+    return EMPTY_COLLAPSED_SUBAGENT_SET;
   }
-  const suppressed =
-    input.suppressedKeys !== undefined && input.suppressedKeys.length > 0
-      ? new Set(input.suppressedKeys)
-      : null;
-  const expanded = new Set<string>();
-  for (const key of input.manualExpandedKeys) {
-    if (suppressed?.has(key)) continue;
-    expanded.add(key);
-  }
+  const collapsed = new Set<string>(input.manualCollapsedKeys);
   if (input.routeThreadKey !== null) {
+    const suppressed =
+      input.suppressedAutoExpandKeys !== undefined && input.suppressedAutoExpandKeys.length > 0
+        ? new Set(input.suppressedAutoExpandKeys)
+        : null;
     for (const ancestorKey of ancestorChainKeys(input.routeThreadKey, input.parentKeyByChildKey)) {
       if (suppressed?.has(ancestorKey)) continue;
-      expanded.add(ancestorKey);
+      collapsed.delete(ancestorKey);
     }
   }
-  return expanded;
+  return collapsed.size === 0 ? EMPTY_COLLAPSED_SUBAGENT_SET : collapsed;
 }
 
 /**
@@ -1591,7 +1593,7 @@ export function resolveSidebarSubagentActiveState(input: {
   readonly enabled: boolean;
   readonly routeThreadKey: string | null;
   readonly listedAncestorThreadKey: string | null;
-  readonly expandedParentKeys: ReadonlySet<string>;
+  readonly collapsedParentKeys: ReadonlySet<string>;
   readonly parentKeyByChildKey: ReadonlyMap<string, string>;
 }): {
   readonly activeParentRowKey: string | null;
@@ -1610,8 +1612,8 @@ export function resolveSidebarSubagentActiveState(input: {
       activeSubagentRowKey: null,
     };
   }
-  const allAncestorsExpanded = ancestors.every((ancestorKey) =>
-    input.expandedParentKeys.has(ancestorKey),
+  const allAncestorsExpanded = ancestors.every(
+    (ancestorKey) => !input.collapsedParentKeys.has(ancestorKey),
   );
   if (allAncestorsExpanded) {
     return {
