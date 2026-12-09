@@ -560,6 +560,19 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("beta group related threads sidebar machines")],
   },
   {
+    id: "sidebar-subagent-tree",
+    title: msg("Sidebar subagent tree"),
+    to: "/settings/labs",
+    searchTerms: [msg("beta subagent tree sidebar nested children expand collapse")],
+  },
+  {
+    id: "delegation-batch-summary",
+    title: msg("Delegation batch summary"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [msg("beta subagent delegate batch summary completion wake parent")],
+  },
+  {
     id: "boring-sidebar-multiline",
     title: msg("Two-line folder rows"),
     to: "/settings/labs",

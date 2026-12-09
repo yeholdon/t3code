@@ -46,6 +46,7 @@ import {
   ArrowRightLeftIcon,
   BotIcon,
   CheckIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -672,6 +673,15 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
   return <Icon aria-hidden className={cn("shrink-0", props.className)} />;
 }
 
+export interface SidebarSubagentTreeSummary {
+  readonly totalCount: number;
+  readonly runningCount: number;
+  readonly failedCount: number;
+  readonly pendingRequestCount: number;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}
+
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
@@ -744,6 +754,7 @@ type SidebarThreadRowProps = {
   onUnpin: (threadRef: ScopedThreadRef) => void;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
+  subagentTreeSummary?: SidebarSubagentTreeSummary | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
   preview?: boolean | undefined;
 };
@@ -1532,6 +1543,90 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {runningSubagents}
       </SharedTooltipTrigger>
     ) : null;
+  const subagentTreeSummary = props.subagentTreeSummary;
+  const subagentTreeToggle =
+    subagentTreeSummary !== undefined && subagentTreeSummary.totalCount > 0
+      ? (() => {
+          const badgeLabel =
+            subagentTreeSummary.runningCount > 0
+              ? `${subagentTreeSummary.runningCount}/${subagentTreeSummary.totalCount}`
+              : `${subagentTreeSummary.totalCount}`;
+          const statusDotClass =
+            subagentTreeSummary.pendingRequestCount > 0
+              ? "bg-warning"
+              : subagentTreeSummary.failedCount > 0
+                ? "bg-error"
+                : subagentTreeSummary.runningCount > 0
+                  ? "bg-info animate-pulse"
+                  : null;
+          const tooltipParts = [
+            gt`${plural(
+              { count: subagentTreeSummary.totalCount },
+              {
+                one: part`${n} subagent`,
+                other: part`${n} subagents`,
+              },
+            )}`,
+          ];
+          if (subagentTreeSummary.runningCount > 0) {
+            tooltipParts.push(gt`${{ count: subagentTreeSummary.runningCount }} running`);
+          }
+          if (subagentTreeSummary.pendingRequestCount > 0) {
+            tooltipParts.push(
+              gt`${{ count: subagentTreeSummary.pendingRequestCount }} waiting for input`,
+            );
+          }
+          if (subagentTreeSummary.failedCount > 0) {
+            tooltipParts.push(gt`${{ count: subagentTreeSummary.failedCount }} failed`);
+          }
+          const tooltipText = tooltipParts.join(", ");
+          return (
+            <SharedTooltipTrigger
+              side="top"
+              label={tooltipText}
+              render={
+                <button
+                  type="button"
+                  aria-expanded={subagentTreeSummary.expanded}
+                  aria-label={
+                    subagentTreeSummary.expanded
+                      ? gt`Collapse subagents (${{ summary: tooltipText }})`
+                      : gt`Expand subagents (${{ summary: tooltipText }})`
+                  }
+                  data-testid="sidebar-subagent-tree-toggle"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    subagentTreeSummary.onToggle();
+                  }}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.stopPropagation();
+                    }
+                  }}
+                  className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-sm border border-sidebar-border/70 bg-sidebar-control-surface px-1 text-2xs font-medium tabular-nums text-secondary-label transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+            >
+              <ChevronRightIcon
+                aria-hidden
+                className={cn(
+                  "size-3 shrink-0 transition-transform",
+                  subagentTreeSummary.expanded && "rotate-90",
+                )}
+              />
+              {statusDotClass !== null ? (
+                <span
+                  aria-hidden
+                  className={cn("size-1.5 shrink-0 rounded-full", statusDotClass)}
+                />
+              ) : null}
+              <span>{badgeLabel}</span>
+            </SharedTooltipTrigger>
+          );
+        })()
+      : null;
   // The status takes the time's place, wherever the layout puts the time.
   const statusNode = pendingSync ? (
     <PendingSyncLabel />
@@ -1897,6 +1992,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : null}
             {pinIndicator}
             {hostPressureIcon}
+            {subagentTreeToggle}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
             {multiline || !shows("issues") ? null : issueBadge}
             {isRegeneratingTitle ? (
@@ -2150,6 +2246,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>
+            {subagentTreeToggle}
             {sortable?.isDragging ? (
               dragDestination
             ) : (

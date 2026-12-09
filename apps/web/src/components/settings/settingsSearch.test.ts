@@ -191,4 +191,16 @@ describe("searchSettings", () => {
       expect(isSettingsSearchScopeAvailable(scope, "checkout")).toBe(true);
     }
   });
+
+  it("indexes the Phase 1 Labs subagent tree and delegation batch summary settings", () => {
+    expect(searchSettings("sidebar subagent tree")[0]).toMatchObject({
+      id: "sidebar-subagent-tree",
+      to: "/settings/labs",
+    });
+    expect(searchSettings("delegation batch summary")[0]).toMatchObject({
+      id: "delegation-batch-summary",
+      to: "/settings/labs",
+      scope: "environment-defaults",
+    });
+  });
 });

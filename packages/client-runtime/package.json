@@ -564,6 +564,10 @@
       "types": "./src/state/contextWindow.ts",
       "default": "./src/state/contextWindow.ts"
     },
+    "./state/subagent-tree": {
+      "types": "./src/state/subagentTree.ts",
+      "default": "./src/state/subagentTree.ts"
+    },
     "./state/thread-subagents": {
       "types": "./src/state/threadSubagents.ts",
       "default": "./src/state/threadSubagents.ts"

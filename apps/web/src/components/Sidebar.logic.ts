@@ -4,6 +4,7 @@ import {
   resolveThreadConnectionStatus,
   resolveThreadWorkingStartedAt,
 } from "@t3tools/client-runtime/state/models";
+import { ancestorChainKeys } from "@t3tools/client-runtime/state/subagent-tree";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import {
   filterVisibleThreadListThreads,
@@ -1534,4 +1535,92 @@ export function threadGroupDestinations(input: {
     environmentLabel:
       machines.size > 1 ? input.environmentLabel(destination.projectRef.environmentId) : null,
   }));
+}
+
+export const SIDEBAR_EXPANDED_SUBAGENT_PARENTS_KEY = "t3code:sidebar:expanded-subagent-parents";
+export const MAX_EXPANDED_SUBAGENT_PARENTS = 200;
+
+const EMPTY_EXPANDED_SUBAGENT_SET: ReadonlySet<string> = new Set();
+
+export function toggleExpandedSubagentParent(
+  expandedKeys: readonly string[],
+  parentKey: string,
+  maxEntries: number = MAX_EXPANDED_SUBAGENT_PARENTS,
+): string[] {
+  if (expandedKeys.includes(parentKey)) {
+    return expandedKeys.filter((key) => key !== parentKey);
+  }
+  const next = [...expandedKeys, parentKey];
+  if (maxEntries <= 0) return [];
+  return next.length > maxEntries ? next.slice(next.length - maxEntries) : next;
+}
+
+export function resolveEffectiveExpandedSubagentParents(input: {
+  readonly enabled: boolean;
+  readonly manualExpandedKeys: ReadonlyArray<string>;
+  readonly routeThreadKey: string | null;
+  readonly parentKeyByChildKey: ReadonlyMap<string, string>;
+  readonly suppressedKeys?: ReadonlyArray<string> | undefined;
+}): ReadonlySet<string> {
+  if (!input.enabled) {
+    return EMPTY_EXPANDED_SUBAGENT_SET;
+  }
+  const suppressed =
+    input.suppressedKeys !== undefined && input.suppressedKeys.length > 0
+      ? new Set(input.suppressedKeys)
+      : null;
+  const expanded = new Set<string>();
+  for (const key of input.manualExpandedKeys) {
+    if (suppressed?.has(key)) continue;
+    expanded.add(key);
+  }
+  if (input.routeThreadKey !== null) {
+    for (const ancestorKey of ancestorChainKeys(input.routeThreadKey, input.parentKeyByChildKey)) {
+      if (suppressed?.has(ancestorKey)) continue;
+      expanded.add(ancestorKey);
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Decides whether the top-level parent row or the nested subagent row carries
+ * the active sidebar highlight.
+ */
+export function resolveSidebarSubagentActiveState(input: {
+  readonly enabled: boolean;
+  readonly routeThreadKey: string | null;
+  readonly listedAncestorThreadKey: string | null;
+  readonly expandedParentKeys: ReadonlySet<string>;
+  readonly parentKeyByChildKey: ReadonlyMap<string, string>;
+}): {
+  readonly activeParentRowKey: string | null;
+  readonly activeSubagentRowKey: string | null;
+} {
+  if (!input.enabled || input.routeThreadKey === null) {
+    return {
+      activeParentRowKey: input.listedAncestorThreadKey,
+      activeSubagentRowKey: null,
+    };
+  }
+  const ancestors = ancestorChainKeys(input.routeThreadKey, input.parentKeyByChildKey);
+  if (ancestors.length === 0) {
+    return {
+      activeParentRowKey: input.listedAncestorThreadKey,
+      activeSubagentRowKey: null,
+    };
+  }
+  const allAncestorsExpanded = ancestors.every((ancestorKey) =>
+    input.expandedParentKeys.has(ancestorKey),
+  );
+  if (allAncestorsExpanded) {
+    return {
+      activeParentRowKey: null,
+      activeSubagentRowKey: input.routeThreadKey,
+    };
+  }
+  return {
+    activeParentRowKey: input.listedAncestorThreadKey,
+    activeSubagentRowKey: null,
+  };
 }

@@ -23,6 +23,14 @@ import { hiddenThreadKeys, NO_HIDDEN_THREADS } from "./threadTagFilter.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import {
+  buildSubagentTree,
+  EMPTY_SUBAGENT_PARENT_KEY_BY_CHILD,
+  EMPTY_SUBAGENT_TREE_BY_PARENT,
+  subagentParentKeyByChildEqual,
+  subagentTreeByParentEqual,
+  type SubagentTreeNode,
+} from "./subagentTree.ts";
+import {
   arrayElementsEqual,
   parseProjectRefCollectionKey,
   parseThreadKey,
@@ -998,6 +1006,34 @@ export function createEnvironmentThreadShellAtoms(input: {
     return next;
   }).pipe(Atom.withLabel("environment-navigation-thread-shells"));
 
+  const subagentTreeGraphAtom = Atom.make((get) =>
+    buildSubagentTree(get(quietThreadShellsAtom)),
+  ).pipe(Atom.withLabel("environment-subagent-tree-graph"));
+
+  let previousSubagentTreeByParent: ReadonlyMap<
+    string,
+    ReadonlyArray<SubagentTreeNode>
+  > = EMPTY_SUBAGENT_TREE_BY_PARENT;
+  const subagentTreeByParentAtom = Atom.make((get) => {
+    const next = get(subagentTreeGraphAtom).treeByParent;
+    if (subagentTreeByParentEqual(previousSubagentTreeByParent, next)) {
+      return previousSubagentTreeByParent;
+    }
+    previousSubagentTreeByParent = next;
+    return next;
+  }).pipe(Atom.withLabel("environment-subagent-tree-by-parent"));
+
+  let previousSubagentParentKeyByChild: ReadonlyMap<string, string> =
+    EMPTY_SUBAGENT_PARENT_KEY_BY_CHILD;
+  const subagentParentKeyByChildAtom = Atom.make((get) => {
+    const next = get(subagentTreeGraphAtom).parentKeyByChild;
+    if (subagentParentKeyByChildEqual(previousSubagentParentKeyByChild, next)) {
+      return previousSubagentParentKeyByChild;
+    }
+    previousSubagentParentKeyByChild = next;
+    return next;
+  }).pipe(Atom.withLabel("environment-subagent-parent-key-by-child"));
+
   return {
     environmentThreadsAtom,
     environmentThreadIndexAtom,
@@ -1013,6 +1049,8 @@ export function createEnvironmentThreadShellAtoms(input: {
     navigationThreadShellsAtom,
     delegatedUnderParentAtom,
     pendingSubagentRequestsAtom,
+    subagentTreeByParentAtom,
+    subagentParentKeyByChildAtom,
     threadShellsForProjectRefsAtom: (refs: ReadonlyArray<ScopedProjectRef>) =>
       threadShellsForProjectRefsAtomFamily(projectRefCollectionKey(refs)),
     threadShellAtom: (ref: ScopedThreadRef) => threadShellAtomFamily(threadKey(ref)),

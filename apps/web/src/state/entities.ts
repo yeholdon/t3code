@@ -11,8 +11,11 @@ import type {
   ThreadStructureVisibleTurnItem,
 } from "@t3tools/client-runtime/state/shell";
 import {
+  EMPTY_SUBAGENT_PARENT_KEY_BY_CHILD,
+  EMPTY_SUBAGENT_TREE_BY_PARENT,
   EMPTY_THREAD_HISTORY_META,
   type EnvironmentThreadStatus,
+  type SubagentTreeNode,
   type ThreadHistoryMeta,
 } from "@t3tools/client-runtime/state/threads";
 import {
@@ -86,6 +89,12 @@ const EMPTY_UPDATED_AT_ATOM = Atom.make<DateTime.Utc | null>(null).pipe(
 const EMPTY_THREAD_HISTORY_ATOM = Atom.make<ThreadHistoryMeta>(EMPTY_THREAD_HISTORY_META).pipe(
   Atom.withLabel("web-thread-history:empty"),
 );
+const EMPTY_SUBAGENT_TREE_BY_PARENT_ATOM = Atom.make<
+  ReadonlyMap<string, ReadonlyArray<SubagentTreeNode>>
+>(EMPTY_SUBAGENT_TREE_BY_PARENT).pipe(Atom.withLabel("web-subagent-tree-by-parent:empty"));
+const EMPTY_SUBAGENT_PARENT_KEY_BY_CHILD_ATOM = Atom.make<ReadonlyMap<string, string>>(
+  EMPTY_SUBAGENT_PARENT_KEY_BY_CHILD,
+).pipe(Atom.withLabel("web-subagent-parent-key-by-child:empty"));
 
 export function useThreadRefs(enabled = true): ReadonlyArray<ScopedThreadRef> {
   return useAtomValue(enabled ? environmentThreadShells.threadRefsAtom : EMPTY_THREAD_REFS_ATOM);
@@ -147,6 +156,24 @@ export function useAllEnvironmentProjectSnapshotsReady(): boolean {
 /** Tasks linked environments run for a listed thread, by thread key; lists show them under it. */
 export function useDelegatedUnderParent(): ReadonlySet<string> {
   return useAtomValue(environmentThreadShells.delegatedUnderParentAtom);
+}
+
+/** Subagent trees grouped by root parent thread key; empty when disabled. */
+export function useSubagentTreeByParent(
+  enabled = true,
+): ReadonlyMap<string, ReadonlyArray<SubagentTreeNode>> {
+  return useAtomValue(
+    enabled ? environmentThreadShells.subagentTreeByParentAtom : EMPTY_SUBAGENT_TREE_BY_PARENT_ATOM,
+  );
+}
+
+/** Child-to-parent lookup for unarchived subagent trees; empty when disabled. */
+export function useSubagentParentKeyByChild(enabled = true): ReadonlyMap<string, string> {
+  return useAtomValue(
+    enabled
+      ? environmentThreadShells.subagentParentKeyByChildAtom
+      : EMPTY_SUBAGENT_PARENT_KEY_BY_CHILD_ATOM,
+  );
 }
 
 export function useThreadShellsForProjectRefs(

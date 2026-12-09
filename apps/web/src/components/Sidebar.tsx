@@ -77,6 +77,10 @@ import {
   type ThreadGroup,
   type ThreadId,
 } from "@t3tools/contracts";
+import {
+  ancestorChainKeys,
+  summarizeSubagentTreeNodes,
+} from "@t3tools/client-runtime/state/subagent-tree";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 
 import {
@@ -168,6 +172,8 @@ import {
   useDelegatedUnderParent,
   useProjects,
   useServerConfigs,
+  useSubagentParentKeyByChild,
+  useSubagentTreeByParent,
   useQuietThreadShells,
   readEnvironmentThreadGroupsEnabled,
 } from "../state/entities";
@@ -234,6 +240,10 @@ import {
   resolveSidebarDropTarget,
   resolveSidebarDropVerb,
   resolveSidebarReorderableThreadKeys,
+  resolveEffectiveExpandedSubagentParents,
+  resolveSidebarSubagentActiveState,
+  SIDEBAR_EXPANDED_SUBAGENT_PARENTS_KEY,
+  toggleExpandedSubagentParent,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   shouldNavigateAfterThreadPark,
@@ -315,6 +325,7 @@ import {
   type SidebarProviderEntry,
   type SidebarSweepAction,
 } from "./sidebar/SidebarThreadRow";
+import { SidebarSubagentTree } from "./sidebar/SidebarSubagentTree";
 import {
   draftTerminalLabel,
   SidebarDraftBlock,
@@ -338,6 +349,9 @@ declare module "@tanstack/react-router" {
 }
 
 let nextFileDropNavigationId = 0;
+
+const EXPANDED_SUBAGENT_PARENTS_SCHEMA = Schema.Array(Schema.String);
+const EMPTY_EXPANDED_SUBAGENT_PARENTS: readonly string[] = [];
 
 function sameSidebarProviderEntries(
   left: ReadonlyMap<string, SidebarProviderEntry>,
@@ -1062,7 +1076,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
+  const sidebarSubagentTreeEnabled = useClientSettings(
+    (settings) => settings.sidebarSubagentTreeEnabled,
+  );
   const storedRowLayout = useClientSettings((settings) => settings.sidebarRowLayout);
+  const subagentTreeByParent = useSubagentTreeByParent(sidebarSubagentTreeEnabled);
+  const subagentParentKeyByChild = useSubagentParentKeyByChild(sidebarSubagentTreeEnabled);
+  const [manualExpandedSubagentParents, setManualExpandedSubagentParents] = useLocalStorage(
+    SIDEBAR_EXPANDED_SUBAGENT_PARENTS_KEY,
+    EMPTY_EXPANDED_SUBAGENT_PARENTS,
+    EXPANDED_SUBAGENT_PARENTS_SCHEMA,
+  );
+  const [collapsedSubagentParentsForRoute, setCollapsedSubagentParentsForRoute] = useState<{
+    readonly routeKey: string;
+    readonly keys: readonly string[];
+  } | null>(null);
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
@@ -1211,6 +1239,55 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeThreadRef === null
       ? null
       : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+  const suppressedSubagentRouteKeys =
+    routeThreadKey !== null && collapsedSubagentParentsForRoute?.routeKey === routeThreadKey
+      ? collapsedSubagentParentsForRoute.keys
+      : undefined;
+  const effectiveExpandedSubagentParents = resolveEffectiveExpandedSubagentParents({
+    enabled: sidebarSubagentTreeEnabled,
+    manualExpandedKeys: manualExpandedSubagentParents,
+    routeThreadKey,
+    parentKeyByChildKey: subagentParentKeyByChild,
+    suppressedKeys: suppressedSubagentRouteKeys,
+  });
+  const subagentActiveState = resolveSidebarSubagentActiveState({
+    enabled: sidebarSubagentTreeEnabled,
+    routeThreadKey,
+    listedAncestorThreadKey: routeRowThreadKey,
+    expandedParentKeys: effectiveExpandedSubagentParents,
+    parentKeyByChildKey: subagentParentKeyByChild,
+  });
+  const toggleSubagentParentExpanded = (parentKey: string) => {
+    const currentlyExpanded = effectiveExpandedSubagentParents.has(parentKey);
+    const routeAncestors =
+      routeThreadKey === null ? [] : ancestorChainKeys(routeThreadKey, subagentParentKeyByChild);
+    if (currentlyExpanded) {
+      if (manualExpandedSubagentParents.includes(parentKey)) {
+        setManualExpandedSubagentParents((previous) =>
+          toggleExpandedSubagentParent(previous, parentKey),
+        );
+      }
+      if (routeThreadKey !== null && routeAncestors.includes(parentKey)) {
+        setCollapsedSubagentParentsForRoute((previous) => {
+          const keys = previous?.routeKey === routeThreadKey ? previous.keys : [];
+          return keys.includes(parentKey)
+            ? { routeKey: routeThreadKey, keys }
+            : { routeKey: routeThreadKey, keys: [...keys, parentKey] };
+        });
+      }
+    } else {
+      setManualExpandedSubagentParents((previous) =>
+        previous.includes(parentKey) ? previous : toggleExpandedSubagentParent(previous, parentKey),
+      );
+      if (routeThreadKey !== null) {
+        setCollapsedSubagentParentsForRoute((previous) => {
+          if (previous === null || previous.routeKey !== routeThreadKey) return null;
+          const nextKeys = previous.keys.filter((key) => key !== parentKey);
+          return nextKeys.length === 0 ? null : { routeKey: routeThreadKey, keys: nextKeys };
+        });
+      }
+    }
+  };
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
   const routeKeyInPlace = routeDraftThread?.promotedTo != null;
@@ -3969,7 +4046,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       dragState === null || isContextDrag
                         ? undefined
                         : groupOutlines.get(dragState.activeKey);
-                    const renderThreadRow = (
+                    const items: ReactNode[] = [
+                      <SidebarDraftBlock
+                        key="draft-sessions"
+                        draftIds={draftIds}
+                        routeDraftComposer={routeDraftComposer}
+                        terminalLabels={draftTerminalLabels}
+                        jumpLabelByDraftId={draftJumpLabelById}
+                        projectByKey={projectByKey}
+                        projectIconFallbacksByKey={projectIconFallbacksByKey}
+                        projectDisplayNameByKey={projectDisplayNameByKey}
+                        routeDraftId={routeDraftIdForRows}
+                        layout={rowLayout}
+                        onNavigateToDraft={navigateToDraft}
+                        onDraftContextMenu={handleDraftContextMenu}
+                      />,
+                    ];
+                    const pushThreadRow = (
                       thread: EnvironmentThreadShell,
                       section: SidebarSection,
                       // The tree row of the project folder this row sits in.
@@ -3990,7 +4083,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           : isCard
                             ? "card"
                             : "slim";
-                      return (
+                      const subagentNodes = sidebarSubagentTreeEnabled
+                        ? subagentTreeByParent.get(threadKey)
+                        : undefined;
+                      const hasSubagentTree =
+                        subagentNodes !== undefined && subagentNodes.length > 0;
+                      const isSubagentTreeExpanded =
+                        hasSubagentTree && effectiveExpandedSubagentParents.has(threadKey);
+                      items.push(
                         <SortableThreadRow
                           key={threadKey}
                           sortableId={threadKey}
@@ -4053,8 +4153,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               : null
                           }
                           wokeAt={threadWokeAt(thread, { now: snoozeNow })}
-                          isActive={routeRowThreadKey === threadKey}
-                          revealRef={routeRowThreadKey === threadKey ? revealActiveRow : undefined}
+                          isActive={subagentActiveState.activeParentRowKey === threadKey}
+                          revealRef={
+                            subagentActiveState.activeParentRowKey === threadKey
+                              ? revealActiveRow
+                              : undefined
+                          }
                           isRouteThread={routeThreadKey === threadKey}
                           readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
                           jumpLabel={showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null}
@@ -4095,27 +4199,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onUnpin={attemptUnpin}
                           onAcknowledgeWoke={acknowledgeWoke}
                           onFileDropThreads={handleThreadFileDrop}
-                        />
+                          subagentTreeSummary={
+                            hasSubagentTree
+                              ? {
+                                  ...summarizeSubagentTreeNodes(subagentNodes),
+                                  expanded: isSubagentTreeExpanded,
+                                  onToggle: () => toggleSubagentParentExpanded(threadKey),
+                                }
+                              : undefined
+                          }
+                        />,
                       );
+                      if (isSubagentTreeExpanded) {
+                        items.push(
+                          <SidebarSubagentTree
+                            key={`subagent-tree:${threadKey}`}
+                            nodes={subagentNodes}
+                            expandedKeys={effectiveExpandedSubagentParents}
+                            activeThreadKey={subagentActiveState.activeSubagentRowKey}
+                            onToggleExpand={toggleSubagentParentExpanded}
+                            onSelectThread={navigateToThread}
+                            navigationParent={threadKey}
+                          />,
+                        );
+                      }
                     };
                     const from =
                       isContextDrag || draggedOutline ? null : (dragState?.activeSection ?? null);
-                    const items: ReactNode[] = [
-                      <SidebarDraftBlock
-                        key="draft-sessions"
-                        draftIds={draftIds}
-                        routeDraftComposer={routeDraftComposer}
-                        terminalLabels={draftTerminalLabels}
-                        jumpLabelByDraftId={draftJumpLabelById}
-                        projectByKey={projectByKey}
-                        projectIconFallbacksByKey={projectIconFallbacksByKey}
-                        projectDisplayNameByKey={projectDisplayNameByKey}
-                        routeDraftId={routeDraftIdForRows}
-                        layout={rowLayout}
-                        onNavigateToDraft={navigateToDraft}
-                        onDraftContextMenu={handleDraftContextMenu}
-                      />,
-                    ];
                     for (const item of sidebarListItems) {
                       if (item.kind === "group") {
                         const outline = groupOutlines.get(item.key);
@@ -4204,8 +4314,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       if (item.kind === "thread") {
                         // Folders draw active rows in their own place below.
                         if (projectFolders !== null && item.section === "active") continue;
-                        if (!item.hidden)
-                          items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
+                        if (!item.hidden) pushThreadRow(threadByKey.get(item.key)!, item.section);
                         continue;
                       }
                       if (projectFolders !== null && item.marker === "active-placeholder") {
@@ -4224,7 +4333,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             />,
                           );
                           for (const thread of folder.threads) {
-                            items.push(renderThreadRow(thread, "active", folderRow));
+                            pushThreadRow(thread, "active", folderRow);
                           }
                           if (showMore || folder.canShowLess) {
                             items.push(

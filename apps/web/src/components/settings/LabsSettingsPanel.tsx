@@ -41,6 +41,8 @@ export function LabsSettingsPanel() {
       <SettingsSection id="beta" title={gt`Beta`}>
         <BoringSidebarRow />
         <ThreadGroupsRow />
+        <SidebarSubagentTreeRow />
+        <DelegationBatchSummaryRow />
         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
         {/* Clerk is only mounted when this build has T3 Connect. */}
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
@@ -101,6 +103,54 @@ function ThreadGroupsRow() {
           checked={settings.threadGroupsEnabled}
           onCheckedChange={(checked) => updateSettings({ threadGroupsEnabled: Boolean(checked) })}
           aria-label={gt`Thread groups`}
+        />
+      }
+    />
+  );
+}
+
+function SidebarSubagentTreeRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      {...searchableSetting("sidebar-subagent-tree")}
+      devicePreference
+      description={gt`Show a collapsible tree of subagents beneath their parent thread in the sidebar, with status indicators and direct navigation to each subagent conversation.`}
+      control={
+        <Switch
+          checked={settings.sidebarSubagentTreeEnabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ sidebarSubagentTreeEnabled: Boolean(checked) })
+          }
+          aria-label={gt`Sidebar subagent tree`}
+        />
+      }
+    />
+  );
+}
+
+function DelegationBatchSummaryRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("delegation-batch-summary")}
+      settingKeys={["delegationBatchSummaryEnabled"]}
+      description={gt`Wait for all async delegated tasks in a batch to finish, then wake the parent thread once with a combined summary. Turn it on for each machine.`}
+      control={
+        <ScopedSwitch
+          settingKeys={["delegationBatchSummaryEnabled"]}
+          checked={settings.delegationBatchSummaryEnabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ delegationBatchSummaryEnabled: Boolean(checked) })
+          }
+          aria-label={gt`Delegation batch summary`}
         />
       }
     />

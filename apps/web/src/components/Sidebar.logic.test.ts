@@ -31,6 +31,9 @@ import {
   type SidebarListMarker,
   type SidebarSection,
   resolveSidebarDropVerb,
+  resolveEffectiveExpandedSubagentParents,
+  resolveSidebarSubagentActiveState,
+  toggleExpandedSubagentParent,
   groupSidebarThreadsByProject,
   threadGroupDestinations,
   withoutRemovedCheckout,
@@ -1006,5 +1009,126 @@ describe("resolveScopedNewThreadProjectRef", () => {
         viewed: { environmentId: "env-remote", projectId: "api-remote" },
       }),
     ).toBe(remote);
+  });
+});
+
+describe("sidebar subagent tree state and active highlight", () => {
+  const parentMap = new Map<string, string>([
+    ["env:child", "env:master"],
+    ["env:grandchild", "env:child"],
+  ]);
+
+  it("toggles manual expanded parent keys and enforces the max entry cap", () => {
+    expect(toggleExpandedSubagentParent([], "env:master")).toEqual(["env:master"]);
+    expect(toggleExpandedSubagentParent(["env:master", "env:other"], "env:master")).toEqual([
+      "env:other",
+    ]);
+    expect(toggleExpandedSubagentParent(["a", "b", "c"], "d", 3)).toEqual(["b", "c", "d"]);
+  });
+
+  it("preserves legacy behavior when sidebarSubagentTreeEnabled is false", () => {
+    const expanded = resolveEffectiveExpandedSubagentParents({
+      enabled: false,
+      manualExpandedKeys: ["env:master", "env:child"],
+      routeThreadKey: "env:grandchild",
+      parentKeyByChildKey: parentMap,
+    });
+    expect(expanded.size).toBe(0);
+
+    expect(
+      resolveSidebarSubagentActiveState({
+        enabled: false,
+        routeThreadKey: "env:grandchild",
+        listedAncestorThreadKey: "env:master",
+        expandedParentKeys: new Set(["env:master", "env:child"]),
+        parentKeyByChildKey: parentMap,
+      }),
+    ).toEqual({
+      activeParentRowKey: "env:master",
+      activeSubagentRowKey: null,
+    });
+  });
+
+  it("auto-expands the full ancestor chain for the routed subagent and highlights the subagent row", () => {
+    const expanded = resolveEffectiveExpandedSubagentParents({
+      enabled: true,
+      manualExpandedKeys: [],
+      routeThreadKey: "env:grandchild",
+      parentKeyByChildKey: parentMap,
+    });
+    expect([...expanded]).toEqual(["env:child", "env:master"]);
+
+    expect(
+      resolveSidebarSubagentActiveState({
+        enabled: true,
+        routeThreadKey: "env:grandchild",
+        listedAncestorThreadKey: "env:master",
+        expandedParentKeys: expanded,
+        parentKeyByChildKey: parentMap,
+      }),
+    ).toEqual({
+      activeParentRowKey: null,
+      activeSubagentRowKey: "env:grandchild",
+    });
+  });
+
+  it("falls back to highlighting the top-level parent row when any ancestor is collapsed", () => {
+    const collapsedIntermediate = resolveEffectiveExpandedSubagentParents({
+      enabled: true,
+      manualExpandedKeys: ["env:master"],
+      routeThreadKey: "env:grandchild",
+      parentKeyByChildKey: parentMap,
+      suppressedKeys: ["env:child"],
+    });
+    expect(collapsedIntermediate.has("env:master")).toBe(true);
+    expect(collapsedIntermediate.has("env:child")).toBe(false);
+
+    expect(
+      resolveSidebarSubagentActiveState({
+        enabled: true,
+        routeThreadKey: "env:grandchild",
+        listedAncestorThreadKey: "env:master",
+        expandedParentKeys: collapsedIntermediate,
+        parentKeyByChildKey: parentMap,
+      }),
+    ).toEqual({
+      activeParentRowKey: "env:master",
+      activeSubagentRowKey: null,
+    });
+
+    const collapsedRoot = resolveEffectiveExpandedSubagentParents({
+      enabled: true,
+      manualExpandedKeys: [],
+      routeThreadKey: "env:grandchild",
+      parentKeyByChildKey: parentMap,
+      suppressedKeys: ["env:master"],
+    });
+    expect(
+      resolveSidebarSubagentActiveState({
+        enabled: true,
+        routeThreadKey: "env:grandchild",
+        listedAncestorThreadKey: "env:master",
+        expandedParentKeys: collapsedRoot,
+        parentKeyByChildKey: parentMap,
+      }),
+    ).toEqual({
+      activeParentRowKey: "env:master",
+      activeSubagentRowKey: null,
+    });
+  });
+
+  it("keeps top-level thread highlight unchanged when viewing a non-subagent thread", () => {
+    expect(
+      resolveSidebarSubagentActiveState({
+        enabled: true,
+        routeThreadKey: "env:master",
+        listedAncestorThreadKey: "env:master",
+        expandedParentKeys: new Set(["env:master"]),
+        parentKeyByChildKey: parentMap,
+      }),
+    ).toEqual({
+      activeParentRowKey: "env:master",
+      activeSubagentRowKey: null,
+    });
   });
 });
