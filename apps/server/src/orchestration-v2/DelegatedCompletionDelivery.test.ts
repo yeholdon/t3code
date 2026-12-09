@@ -49,6 +49,8 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -122,6 +124,7 @@ const layerTestProviderInstanceRegistry = Layer.merge(
 const layerTest = Layer.mergeAll(
   RuntimeLayer.layer,
   RuntimeLayer.layerEventSink,
+  ProjectionStore.layer,
   ThreadCommandExecutor.layer,
   EffectOutbox.layer,
 ).pipe(
@@ -176,7 +179,7 @@ const seedParentWithTerminalTask = (input: {
   readonly rootNodeId: NodeId;
   readonly taskId: NodeId;
   readonly deliveryState: "pending" | "delivered" | "claimed" | "acknowledged" | "disposed";
-  readonly completionWake?: "always" | "settled_only";
+  readonly completionWake?: "always" | "settled_only" | "batch_all_terminal";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed" | "rolled_back";
   readonly siblingTasks?: ReadonlyArray<{
@@ -1281,6 +1284,9 @@ const delegateChild = (input: {
   readonly rootNodeId: NodeId;
   readonly name: string;
   readonly turnItem?: boolean;
+  readonly completionWake?: "always" | "settled_only" | "batch_all_terminal";
+  readonly batchId?: string;
+  readonly startedAt?: DateTime.Utc;
   readonly now: DateTime.Utc;
 }) =>
   Effect.gen(function* () {
@@ -1353,10 +1359,11 @@ const delegateChild = (input: {
             prompt: `Run ${input.name}.`,
             title: null,
             model: null,
-            completionWake: "always",
+            completionWake: input.completionWake ?? "always",
+            ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
             status: "running",
             result: null,
-            startedAt: input.now,
+            startedAt: input.startedAt ?? input.now,
             completedAt: null,
             updatedAt: input.now,
           },
@@ -4041,6 +4048,647 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         );
         assert.equal(finished?.status, "completed");
         assert.notEqual(finished?.completionDelivery?.state, "disposed");
+      }),
+  );
+});
+
+const layerBatchContinuationTest = DelegatedTaskQuestionReactor.layer.pipe(
+  Layer.provideMerge(layerContinuationWorkerTest),
+);
+
+it.layer(layerBatchContinuationTest)("batch_all_terminal delegated completion delivery", (it) => {
+  const finishChildRun = (input: {
+    readonly child: {
+      readonly task: { readonly id: NodeId };
+      readonly childThreadId: ThreadId;
+      readonly run: OrchestrationV2Run;
+    };
+    readonly status: "completed" | "failed" | "cancelled";
+    readonly resultText?: string;
+    readonly now: DateTime.Utc;
+  }) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const before = yield* sink.latestSequence();
+      const childRun = input.child.run;
+      const events = [
+        ...(input.resultText === undefined
+          ? []
+          : [
+              {
+                id: EventId.make(`event:batch-result:${input.child.task.id}`),
+                type: "turn-item.updated" as const,
+                threadId: input.child.childThreadId,
+                runId: childRun.id,
+                nodeId: childRun.rootNodeId ?? input.child.task.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: input.now,
+                payload: {
+                  id: TurnItemId.make(`item:batch-result:${input.child.task.id}`),
+                  threadId: input.child.childThreadId,
+                  runId: childRun.id,
+                  nodeId: childRun.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  status: "completed" as const,
+                  title: "Assistant response",
+                  startedAt: input.now,
+                  completedAt: input.now,
+                  updatedAt: input.now,
+                  type: "assistant_message" as const,
+                  messageId: MessageId.make(`message:batch-result:${input.child.task.id}`),
+                  text: input.resultText,
+                  streaming: false,
+                },
+              },
+            ]),
+        {
+          ...runEvent({
+            threadId: input.child.childThreadId,
+            runId: childRun.id,
+            ordinal: childRun.ordinal,
+            status: input.status,
+            now: input.now,
+          }),
+          payload: {
+            ...childRun,
+            status: input.status,
+            startedAt: input.now,
+            completedAt: input.now,
+            ...(input.status === "failed" ? { error: input.resultText ?? "child failed" } : {}),
+          },
+        },
+      ];
+      yield* sink.write({ events });
+      yield* sink.stream({ afterSequence: before, eventType: "subagent.updated" }).pipe(
+        Stream.filter(
+          (stored) =>
+            stored.event.type === "subagent.updated" &&
+            stored.event.payload.id === input.child.task.id &&
+            stored.event.payload.status === input.status,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      return before;
+    });
+
+  const awaitDelegatedWakeMessage = (threadId: ThreadId, afterSequence: number) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const stored = yield* sink.stream({ afterSequence, eventType: "message.updated" }).pipe(
+        Stream.filter(
+          (entry) =>
+            entry.event.type === "message.updated" &&
+            entry.event.threadId === threadId &&
+            entry.event.payload.delegatedCompletion !== undefined,
+        ),
+        Stream.take(1),
+        Stream.runCollect,
+      );
+      const first = Array.from(stored)[0];
+      assert.isDefined(first);
+      return first!.event.type === "message.updated" ? first!.event.payload : undefined;
+    });
+
+  it.effect(
+    "aggregates 3 batch_all_terminal tasks (A -> B -> C) and wakes the parent once with all 3 results",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:batch-3-tasks");
+        const projectId = ProjectId.make("project:batch-3-tasks");
+        const runId = RunId.make("run:batch-3-tasks:parent");
+        const rootNodeId = NodeId.make("node:batch-3-tasks:root");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId: NodeId.make("node:batch-3-tasks:seed"),
+          deliveryState: "acknowledged",
+          parentRunStatus: "completed",
+          now,
+        });
+
+        const childA = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-3-a",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 1 }),
+          now,
+        });
+        const childB = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-3-b",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 2 }),
+          now,
+        });
+        const childC = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-3-c",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 3 }),
+          now,
+        });
+
+        // A finishes -> held pending, no wake
+        yield* finishChildRun({ child: childA, status: "completed", resultText: "Result A", now });
+        let parent = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          parent.subagents.find((t) => t.id === childA.task.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.isNull(parent.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery);
+        assert.equal(parent.messages.filter((m) => m.delegatedCompletion !== undefined).length, 0);
+
+        // B finishes -> still held pending, no wake
+        yield* finishChildRun({ child: childB, status: "completed", resultText: "Result B", now });
+        parent = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          parent.subagents.find((t) => t.id === childB.task.id)?.completionDelivery?.state,
+          "pending",
+        );
+        assert.isNull(parent.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery);
+        assert.equal(parent.messages.filter((m) => m.delegatedCompletion !== undefined).length, 0);
+
+        // C finishes -> triggers exactly 1 unified summary wake containing A, B, and C
+        const beforeC = yield* finishChildRun({
+          child: childC,
+          status: "completed",
+          resultText: "Result C",
+          now,
+        });
+        const wakeMessage = yield* awaitDelegatedWakeMessage(threadId, beforeC);
+        assert.isDefined(wakeMessage);
+        assert.deepEqual(wakeMessage!.delegatedCompletion?.taskIds, [
+          childA.task.id,
+          childB.task.id,
+          childC.task.id,
+        ]);
+        assert.include(wakeMessage!.text, "[Batch summary: 3/3 tasks finished (3 completed)]");
+        assert.include(wakeMessage!.text, "Result A");
+        assert.include(wakeMessage!.text, "Result B");
+        assert.include(wakeMessage!.text, "Result C");
+
+        parent = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(parent.messages.filter((m) => m.delegatedCompletion !== undefined).length, 1);
+        for (const id of [childA.task.id, childB.task.id, childC.task.id]) {
+          assert.equal(
+            parent.subagents.find((t) => t.id === id)?.completionDelivery?.state,
+            "claimed",
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "holds batch tasks while parent run is live without steering, then releases 1 unified summary when parent run completes",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:batch-slow-parent");
+        const projectId = ProjectId.make("project:batch-slow-parent");
+        const runId = RunId.make("run:batch-slow-parent:parent");
+        const rootNodeId = NodeId.make("node:batch-slow-parent:root");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId: NodeId.make("node:batch-slow-parent:seed"),
+          deliveryState: "acknowledged",
+          parentRunStatus: "running",
+          now,
+        });
+
+        const childA = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-slow-a",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 1 }),
+          now,
+        });
+        const childB = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-slow-b",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 2 }),
+          now,
+        });
+        const childC = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-slow-c",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 3 }),
+          now,
+        });
+
+        // All 3 children finish while the parent run is still running
+        yield* finishChildRun({ child: childA, status: "completed", resultText: "Fast A", now });
+        yield* finishChildRun({ child: childB, status: "completed", resultText: "Fast B", now });
+        yield* finishChildRun({ child: childC, status: "completed", resultText: "Fast C", now });
+
+        const whileRunning = yield* orchestrator.getThreadProjection(threadId);
+        for (const id of [childA.task.id, childB.task.id, childC.task.id]) {
+          assert.equal(
+            whileRunning.subagents.find((t) => t.id === id)?.completionDelivery?.state,
+            "pending",
+          );
+        }
+        assert.isNull(whileRunning.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery);
+        assert.equal(
+          whileRunning.messages.filter((m) => m.delegatedCompletion !== undefined).length,
+          0,
+        );
+        assert.isFalse(
+          whileRunning.turnItems.some(
+            (item) =>
+              item.type === "user_message" &&
+              (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer"),
+          ),
+        );
+
+        // Parent run finishes -> releases the barrier and triggers 1 unified summary wake
+        const parentRun = whileRunning.runs.find((r) => r.id === runId)!;
+        const beforeParentEnd = yield* sink.latestSequence();
+        yield* sink.write({
+          events: [
+            {
+              ...runEvent({ threadId, runId, ordinal: 1, status: "completed", now }),
+              payload: { ...parentRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+
+        const wakeMessage = yield* awaitDelegatedWakeMessage(threadId, beforeParentEnd);
+        assert.isDefined(wakeMessage);
+        assert.deepEqual(wakeMessage!.delegatedCompletion?.taskIds, [
+          childA.task.id,
+          childB.task.id,
+          childC.task.id,
+        ]);
+        assert.include(wakeMessage!.text, "[Batch summary: 3/3 tasks finished (3 completed)]");
+        assert.include(wakeMessage!.text, "Fast A");
+        assert.include(wakeMessage!.text, "Fast B");
+        assert.include(wakeMessage!.text, "Fast C");
+      }),
+  );
+
+  it.effect(
+    "releases unified summary on mixed terminal states (completed + failed + cancelled) and on dispose",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+
+        // Case 1: completed + failed + cancelled
+        const threadId1 = ThreadId.make("thread:batch-mixed-terminal");
+        const projectId1 = ProjectId.make("project:batch-mixed-terminal");
+        const runId1 = RunId.make("run:batch-mixed-terminal:parent");
+        const rootNodeId1 = NodeId.make("node:batch-mixed-terminal:root");
+        yield* seedParentWithTerminalTask({
+          threadId: threadId1,
+          projectId: projectId1,
+          runId: runId1,
+          rootNodeId: rootNodeId1,
+          taskId: NodeId.make("node:batch-mixed-terminal:seed"),
+          deliveryState: "acknowledged",
+          parentRunStatus: "completed",
+          now,
+        });
+        const mA = yield* delegateChild({
+          threadId: threadId1,
+          projectId: projectId1,
+          runId: runId1,
+          rootNodeId: rootNodeId1,
+          name: "batch-mixed-a",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 1 }),
+          now,
+        });
+        const mB = yield* delegateChild({
+          threadId: threadId1,
+          projectId: projectId1,
+          runId: runId1,
+          rootNodeId: rootNodeId1,
+          name: "batch-mixed-b",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 2 }),
+          now,
+        });
+        const mC = yield* delegateChild({
+          threadId: threadId1,
+          projectId: projectId1,
+          runId: runId1,
+          rootNodeId: rootNodeId1,
+          name: "batch-mixed-c",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 3 }),
+          now,
+        });
+
+        yield* finishChildRun({ child: mA, status: "completed", resultText: "Mixed OK", now });
+        yield* finishChildRun({ child: mB, status: "failed", resultText: "Mixed boom", now });
+        const beforeCancel = yield* finishChildRun({ child: mC, status: "cancelled", now });
+
+        const mixedWake = yield* awaitDelegatedWakeMessage(threadId1, beforeCancel);
+        assert.isDefined(mixedWake);
+        assert.deepEqual(mixedWake!.delegatedCompletion?.taskIds, [
+          mA.task.id,
+          mB.task.id,
+          mC.task.id,
+        ]);
+        assert.include(
+          mixedWake!.text,
+          "[Batch summary: 3/3 tasks finished (1 completed, 1 failed, 1 cancelled)]",
+        );
+
+        // Case 2: disposing the last running sibling releases remaining pending tasks
+        const threadId2 = ThreadId.make("thread:batch-dispose-release");
+        const projectId2 = ProjectId.make("project:batch-dispose-release");
+        const runId2 = RunId.make("run:batch-dispose-release:parent");
+        const rootNodeId2 = NodeId.make("node:batch-dispose-release:root");
+        yield* seedParentWithTerminalTask({
+          threadId: threadId2,
+          projectId: projectId2,
+          runId: runId2,
+          rootNodeId: rootNodeId2,
+          taskId: NodeId.make("node:batch-dispose-release:seed"),
+          deliveryState: "acknowledged",
+          parentRunStatus: "completed",
+          now,
+        });
+        const dA = yield* delegateChild({
+          threadId: threadId2,
+          projectId: projectId2,
+          runId: runId2,
+          rootNodeId: rootNodeId2,
+          name: "batch-dispose-a",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 1 }),
+          now,
+        });
+        const dB = yield* delegateChild({
+          threadId: threadId2,
+          projectId: projectId2,
+          runId: runId2,
+          rootNodeId: rootNodeId2,
+          name: "batch-dispose-b",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 2 }),
+          now,
+        });
+        const dC = yield* delegateChild({
+          threadId: threadId2,
+          projectId: projectId2,
+          runId: runId2,
+          rootNodeId: rootNodeId2,
+          name: "batch-dispose-c",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 3 }),
+          now,
+        });
+
+        yield* finishChildRun({ child: dA, status: "completed", resultText: "Dispose A", now });
+        yield* finishChildRun({ child: dB, status: "failed", resultText: "Dispose B", now });
+        const sink = yield* EventSink.EventSinkV2;
+        const beforeDispose = yield* sink.latestSequence();
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make("command:batch-dispose-c"),
+          parentThreadId: threadId2,
+          taskId: dC.task.id,
+        });
+        const disposeWake = yield* awaitDelegatedWakeMessage(threadId2, beforeDispose);
+        assert.isDefined(disposeWake);
+        assert.deepEqual(disposeWake!.delegatedCompletion?.taskIds, [dA.task.id, dB.task.id]);
+        assert.include(
+          disposeWake!.text,
+          "[Batch summary: 2/2 tasks finished (1 completed, 1 failed)]",
+        );
+      }),
+  );
+
+  it.effect(
+    "lets DelegatedTaskQuestionReactor pierce the batch barrier immediately, then delivers unified batch summary once all tasks finish",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:batch-question-pierce");
+        const projectId = ProjectId.make("project:batch-question-pierce");
+        const runId = RunId.make("run:batch-question-pierce:parent");
+        const rootNodeId = NodeId.make("node:batch-question-pierce:root");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId: NodeId.make("node:batch-question-pierce:seed"),
+          deliveryState: "acknowledged",
+          parentRunStatus: "completed",
+          now,
+        });
+
+        const childA = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-q-a",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 1 }),
+          now,
+        });
+        const childB = yield* delegateChild({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          name: "batch-q-b",
+          completionWake: "batch_all_terminal",
+          startedAt: DateTime.add(now, { seconds: 2 }),
+          now,
+        });
+
+        // Child A asks a user_input question while Child B is still running
+        const requestId = RuntimeRequestId.make("request:batch-q-a:1");
+        const questionEvent = {
+          id: EventId.make("event:batch-q-a:request"),
+          type: "runtime-request.updated" as const,
+          threadId: childA.childThreadId,
+          runId: childA.run.id,
+          nodeId: childA.run.rootNodeId ?? childA.task.id,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: {
+            id: requestId,
+            nodeId: childA.run.rootNodeId ?? childA.task.id,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "user_input" as const,
+            status: "pending" as const,
+            responseCapability: {
+              type: "live" as const,
+              providerSessionId: ProviderSessionId.make("provider-session:batch-q-a"),
+            },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        };
+        yield* sink.write({ events: [questionEvent] });
+        yield* reactor.handle(questionEvent);
+
+        const afterQuestion = yield* orchestrator.getThreadProjection(threadId);
+        const questionWake = afterQuestion.messages.find(
+          (message) =>
+            message.notification?.source.kind === "delegated_task" &&
+            message.text.includes(requestId),
+        );
+        assert.isDefined(questionWake, "question reactor must wake parent immediately");
+
+        // Resolve the question and finish A (held pending while B runs), then finish B
+        yield* sink.write({
+          events: [
+            {
+              ...questionEvent,
+              id: EventId.make("event:batch-q-a:request-resolved"),
+              payload: {
+                ...questionEvent.payload,
+                status: "resolved" as const,
+                resolvedAt: now,
+              },
+            },
+          ],
+        });
+        yield* finishChildRun({
+          child: childA,
+          status: "completed",
+          resultText: "Answered A",
+          now,
+        });
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).messages.filter(
+            (m) => m.delegatedCompletion !== undefined,
+          ).length,
+          0,
+        );
+        const beforeB = yield* finishChildRun({
+          child: childB,
+          status: "completed",
+          resultText: "Finished B",
+          now,
+        });
+        const batchWake = yield* awaitDelegatedWakeMessage(threadId, beforeB);
+        assert.isDefined(batchWake);
+        assert.deepEqual(batchWake!.delegatedCompletion?.taskIds, [childA.task.id, childB.task.id]);
+        assert.include(batchWake!.text, "[Batch summary: 2/2 tasks finished (2 completed)]");
+      }),
+  );
+
+  it.effect(
+    "recovers a pending all-terminal batch_all_terminal cohort on a settled parent run",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:batch-recovery");
+        const projectId = ProjectId.make("project:batch-recovery");
+        const runId = RunId.make("run:batch-recovery:parent");
+        const rootNodeId = NodeId.make("node:batch-recovery:root");
+        const taskAId = NodeId.make("node:batch-recovery:a");
+        const taskBId = NodeId.make("node:batch-recovery:b");
+
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId: taskAId,
+          deliveryState: "pending",
+          completionWake: "batch_all_terminal",
+          parentRunStatus: "completed",
+          now,
+        });
+        yield* sink.write({
+          commandId: CommandId.make("command:runtime-reconcile:batch-recovery-b"),
+          events: [
+            {
+              id: EventId.make("event:batch-recovery:b"),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskBId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: taskBId,
+                threadId,
+                runId,
+                parentNodeId: rootNodeId,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "Task B",
+                title: "Task B",
+                model: "gpt-5.4",
+                completionWake: "batch_all_terminal",
+                completionDelivery: { state: "pending", observedByRunId: null },
+                status: "failed",
+                result: "B failed",
+                startedAt: DateTime.add(now, { seconds: 1 }),
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        const beforeRecover = yield* sink.latestSequence();
+        yield* orchestrator.recoverDelegatedTasks;
+        const wakeMessage = yield* awaitDelegatedWakeMessage(threadId, beforeRecover);
+        assert.isDefined(wakeMessage);
+        assert.deepEqual(wakeMessage!.delegatedCompletion?.taskIds, [taskAId, taskBId]);
+        assert.include(
+          wakeMessage!.text,
+          "[Batch summary: 2/2 tasks finished (1 completed, 1 failed)]",
+        );
       }),
   );
 });

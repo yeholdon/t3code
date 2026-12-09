@@ -2571,6 +2571,126 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  it.effect.each([
+    {
+      name: "flag disabled defaults async to always",
+      delegationBatchSummaryEnabled: false,
+      input: { mode: "async" as const },
+      expectedWake: "always",
+      expectedBatchId: undefined,
+    },
+    {
+      name: "flag enabled defaults async to batch_all_terminal and forwards batchId",
+      delegationBatchSummaryEnabled: true,
+      input: { mode: "async" as const, batchId: "batch-alpha" },
+      expectedWake: "batch_all_terminal",
+      expectedBatchId: "batch-alpha",
+    },
+    {
+      name: "explicit completionWake overrides flag",
+      delegationBatchSummaryEnabled: true,
+      input: { mode: "async" as const, completionWake: "always" as const },
+      expectedWake: "always",
+      expectedBatchId: undefined,
+    },
+    {
+      name: "explicit batch_all_terminal works when flag is disabled",
+      delegationBatchSummaryEnabled: false,
+      input: {
+        mode: "async" as const,
+        completionWake: "batch_all_terminal" as const,
+        batchId: "batch-explicit",
+      },
+      expectedWake: "batch_all_terminal",
+      expectedBatchId: "batch-explicit",
+    },
+  ])(
+    "resolves delegated task completionWake and batchId ($name)",
+    ({ delegationBatchSummaryEnabled, input, expectedWake, expectedBatchId }) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          providerThreadId: null,
+          childThreadId,
+          nativeTaskRef: null,
+          prompt: "Batch test.",
+          title: null,
+          model: "gpt-5.4",
+          completionWake: expectedWake,
+          ...(expectedBatchId === undefined ? {} : { batchId: expectedBatchId }),
+          status: "running",
+          result: null,
+          startedAt: null,
+          completedAt: null,
+        };
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId ? parentProjection([task]) : childProjection,
+              ),
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            assertProviderInstanceEnabled: () => Effect.void,
+            dispatch: (command) =>
+              Ref.update(dispatched, (commands) => [...commands, command]).pipe(
+                Effect.as({
+                  sequence: 1,
+                  storedEvents: [
+                    {
+                      sequence: 1,
+                      commandId: null,
+                      event: { type: "subagent.updated", payload: task },
+                    },
+                  ],
+                } as never),
+              ),
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          ServerSettings.layerTest({ delegationBatchSummaryEnabled }),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Batch test.",
+            target: { driverKind: ProviderDriverKind.make("codex") },
+            ...input,
+            clientRequestId: `delegate-batch-flag-${expectedWake}-${expectedBatchId ?? "none"}`,
+          });
+          const commands = yield* Ref.get(dispatched);
+          assert.equal(commands.length, 1);
+          const request = commands[0] as {
+            readonly completionWake?: string;
+            readonly batchId?: string;
+          };
+          assert.equal(request.completionWake, expectedWake);
+          assert.equal(request.batchId, expectedBatchId);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }),
+  );
+
   it.effect.each(["async", "wait"] as const)(
     "prepares a delegated child whose %s caller goes away after its run commits",
     (mode) =>

@@ -202,6 +202,18 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  completionWake: Schema.optional(
+    Schema.Literals(["always", "batch_all_terminal"]).annotate({
+      description:
+        "Async wake policy: 'always' wakes on each finished task; 'batch_all_terminal' waits until every task in the batch reaches a terminal state.",
+    }),
+  ),
+  batchId: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Optional batch identifier grouping async delegated tasks for 'batch_all_terminal' summary delivery. Defaults to the spawning run.",
+    }),
+  ),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 

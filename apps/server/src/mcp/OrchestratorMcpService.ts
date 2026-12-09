@@ -3244,6 +3244,15 @@ const make = Effect.gen(function* () {
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          const batchSummaryEnabled = yield* serverSettings.getSettings.pipe(
+            Effect.map((settings) => settings.delegationBatchSummaryEnabled),
+            Effect.orElseSucceed(() => false),
+          );
+          const completionWake =
+            input.mode === "wait"
+              ? ("settled_only" as const)
+              : (input.completionWake ??
+                (batchSummaryEnabled ? ("batch_all_terminal" as const) : ("always" as const)));
           // ThreadManagementService.dispatch is the chokepoint for this command
           // type's own enablement check, using the same command id and its
           // receipt-replay exemption, so no separate assert runs here.
@@ -3262,10 +3271,11 @@ const make = Effect.gen(function* () {
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-              // Async delegations wake the parent on every child terminal; wait
-              // delegations deliver through the blocking tool call until `awaitTask`
+              // Async delegations wake on each terminal or per-batch when batch summary is enabled;
+              // wait delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.
-              completionWake: input.mode === "wait" ? "settled_only" : "always",
+              completionWake,
+              ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
             })
             .pipe(
               Effect.mapError((error) =>

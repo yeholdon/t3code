@@ -1495,3 +1495,116 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "upgrades active settled_only delegated tasks to always while preserving batch_all_terminal after process loss",
+  () => {
+    const threadId = ThreadId.make("thread_recovery_delegation_wake");
+    const runningRunId = RunId.make("run_recovery_delegation_wake_running");
+    const providerThreadId = ProviderThreadId.make("provider_thread_recovery_delegation_wake");
+    const claudeInstanceId = ProviderInstanceId.make("claude");
+    const driver = ProviderDriverKind.make("claude");
+    const settledOnlyTaskId = NodeId.make("node_recovery_wake_settled_only");
+    const batchTaskId = NodeId.make("node_recovery_wake_batch");
+    const alwaysTaskId = NodeId.make("node_recovery_wake_always");
+    const delegatedTask = (
+      id: NodeId,
+      completionWake: "settled_only" | "batch_all_terminal" | "always",
+    ) => ({
+      id,
+      runId: runningRunId,
+      origin: "app_owned",
+      childThreadId: ThreadId.make(`thread:delegated-task:${id}`),
+      driver,
+      providerInstanceId: claudeInstanceId,
+      status: "running",
+      completionWake,
+    });
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId, providerInstanceId: claudeInstanceId },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver,
+          providerInstanceId: claudeInstanceId,
+          ownerNodeId: null,
+          status: "idle",
+          pendingBackgroundTasks: [],
+        },
+      ],
+      providerTurns: [
+        { runAttemptId: RunAttemptId.make("attempt_recovery_delegation_wake"), status: "running" },
+      ],
+      runs: [
+        {
+          id: runningRunId,
+          ordinal: 1,
+          status: "running",
+          activeAttemptId: RunAttemptId.make("attempt_recovery_delegation_wake"),
+          providerThreadId,
+          providerInstanceId: claudeInstanceId,
+        },
+      ],
+      attempts: [],
+      nodes: [
+        { id: settledOnlyTaskId, runId: runningRunId, status: "running", kind: "subagent" },
+        { id: batchTaskId, runId: runningRunId, status: "running", kind: "subagent" },
+        { id: alwaysTaskId, runId: runningRunId, status: "running", kind: "subagent" },
+      ],
+      subagents: [
+        delegatedTask(settledOnlyTaskId, "settled_only"),
+        delegatedTask(batchTaskId, "batch_all_terminal"),
+        delegatedTask(alwaysTaskId, "always"),
+      ],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      const subagentUpdates = (committedInput?.events ?? []).filter(
+        (event) => event.type === "subagent.updated",
+      );
+      const upgradedSettledOnly = subagentUpdates.find(
+        (event) => event.payload.id === settledOnlyTaskId,
+      );
+      assert.isDefined(upgradedSettledOnly);
+      assert.equal(upgradedSettledOnly!.payload.completionWake, "always");
+
+      assert.isUndefined(
+        subagentUpdates.find((event) => event.payload.id === batchTaskId),
+        "batch_all_terminal task must not be downgraded to always",
+      );
+      assert.isUndefined(subagentUpdates.find((event) => event.payload.id === alwaysTaskId));
+    }).pipe(Effect.provide(layer));
+  },
+);

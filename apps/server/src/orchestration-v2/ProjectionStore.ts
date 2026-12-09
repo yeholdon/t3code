@@ -6226,6 +6226,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE CASE WHEN json_valid(payload_json)
                   THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
+                UNION
+                SELECT thread_id FROM orchestration_v2_projection_subagents
+                WHERE completion_delivery_state = 'pending'
+                  AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.completionWake') = 'batch_all_terminal'
+                    ELSE 0 END
               `;
             case "subagent-results":
               return sql`

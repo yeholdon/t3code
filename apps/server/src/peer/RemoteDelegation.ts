@@ -46,6 +46,7 @@ import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -166,6 +167,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const random = yield* SecureRandom.SecureRandom;
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
@@ -401,6 +403,17 @@ const make = Effect.gen(function* () {
         title,
         ...(launched.runId === null ? {} : { runId: launched.runId }),
       };
+      const batchSummaryEnabled = Option.isNone(serverSettings)
+        ? false
+        : yield* serverSettings.value.getSettings.pipe(
+            Effect.map((settings) => settings.delegationBatchSummaryEnabled),
+            Effect.orElseSucceed(() => false),
+          );
+      const completionWake =
+        input.mode === "wait"
+          ? ("settled_only" as const)
+          : (input.completionWake ??
+            (batchSummaryEnabled ? ("batch_all_terminal" as const) : ("always" as const)));
       const recorded = yield* threads
         .dispatch({
           type: "delegated_task.remote.request",
@@ -414,7 +427,8 @@ const make = Effect.gen(function* () {
           driver: ProviderDriverKind.make("remote"),
           modelSelection: launched.modelSelection,
           remoteChild,
-          completionWake: input.mode === "wait" ? "settled_only" : "always",
+          completionWake,
+          ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
         })
         .pipe(
           // The cause goes to the log; the caller learns only that recording failed.
