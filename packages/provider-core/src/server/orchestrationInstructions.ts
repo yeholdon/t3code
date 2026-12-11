@@ -1,8 +1,19 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 import type { McpToolExposureMode } from "./mcpSession.ts";
 
+export const T3_CODE_HIERARCHICAL_ORCHESTRATION_INSTRUCTIONS = `### Hierarchical child sessions and batch dispatch
+
+- Before splitting a multi-part request across subagents, call \`t3_child_sessions_list\` to inspect existing child sessions under this thread (their titles, roles, summaries, scope paths, and states: \`idle\`, \`working\`, \`human_takeover\`, \`blocked\`, \`failed\`).
+- Use \`t3_batch_dispatch\` to dispatch multiple subtasks in one non-blocking call with a shared \`batchId\` and \`completionWake: "batch_all_terminal"\`.
+- Prefer reusing an \`idle\` child session (\`reuseChildThreadId\` or \`mode: "auto"\`) when the new subtask belongs to the same domain/module so its existing context is preserved; use \`mode: "new"\` for an independent domain or when separate worktree isolation is needed.
+- Never overwrite or preempt a child session marked \`human_takeover\` (the user is conversing with it directly); create a new child or inform the user instead.
+- After \`t3_batch_dispatch\` returns, immediately hand control back to the user (end your turn or handle unrelated work). Do not poll or wait; T3 Code will wake this thread once all tasks in the batch finish.`;
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-export const t3CodeOrchestrationSections = (nativeSubagents = true): ReadonlyArray<string> => [
+export const t3CodeOrchestrationSections = (
+  nativeSubagents = true,
+  delegationBatchSummaryEnabled = false,
+): ReadonlyArray<string> => [
   `## T3 Code orchestration
 
 Ordinary coding tasks need no T3 tools.
@@ -13,9 +24,14 @@ Ordinary coding tasks need no T3 tools.
       : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
   } Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
-- Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
+- ${
+    delegationBatchSummaryEnabled
+      ? `For multi-task delegation, prefer \`t3_child_sessions_list\` + \`t3_batch_dispatch\` (reuse idle matching child sessions when appropriate, or create new ones). For one-off review/re-check without batch reuse, start a new \`delegate_task\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.`
+      : `Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.`
+  }
 - Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.`,
+  ...(delegationBatchSummaryEnabled ? [T3_CODE_HIERARCHICAL_ORCHESTRATION_INSTRUCTIONS] : []),
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
 - Another machine: \`t3_environment_links\` lists linked ones. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools. Continuing this thread there: \`t3_thread_handoff\`, not a delegate.
@@ -30,10 +46,12 @@ Ordinary coding tasks need no T3 tools.
 - Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
 ];
 
-export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
+export const t3CodeOrchestrationInstructions = (delegationBatchSummaryEnabled = false): string => `
 
-${t3CodeOrchestrationSections().join("\n\n")}
+${t3CodeOrchestrationSections(true, delegationBatchSummaryEnabled).join("\n\n")}
 `;
+
+export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions(false);
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -82,6 +100,7 @@ export interface T3AcpInstructionState {
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly delegationBatchSummaryEnabled?: boolean | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -97,7 +116,9 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
-    input.previousState.toolExposure === input.state.toolExposure
+    input.previousState.toolExposure === input.state.toolExposure &&
+    (input.previousState.delegationBatchSummaryEnabled ?? false) ===
+      (input.state.delegationBatchSummaryEnabled ?? false)
   ) {
     return input.prompt;
   }
@@ -109,7 +130,9 @@ export function t3AcpPromptWithInstructions(input: {
       ? [
           ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          t3CodeOrchestrationInstructions(
+            input.state.delegationBatchSummaryEnabled === true,
+          ).trim(),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),
@@ -120,8 +143,12 @@ export function t3AcpPromptWithInstructions(input: {
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean, hasBrowserTools: boolean) =>
-  T3_CODE_ORCHESTRATION_INSTRUCTIONS +
+const orchestrationInstructions = (
+  hasDeviceTools: boolean,
+  hasBrowserTools: boolean,
+  delegationBatchSummaryEnabled = false,
+) =>
+  t3CodeOrchestrationInstructions(delegationBatchSummaryEnabled) +
   (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "") +
   (hasDeviceTools ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : "");
 
@@ -135,6 +162,7 @@ export function t3OrchestrationPrompt(input: {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
+  readonly delegationBatchSummaryEnabled?: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly browserInstructionsDelivered: boolean;
@@ -153,7 +181,13 @@ export function t3OrchestrationPrompt(input: {
             ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
             : undefined,
         ]
-      : [orchestrationInstructions(input.hasDeviceTools, input.hasBrowserTools)]),
+      : [
+          orchestrationInstructions(
+            input.hasDeviceTools,
+            input.hasBrowserTools,
+            input.delegationBatchSummaryEnabled === true,
+          ),
+        ]),
     input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
   ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
   return instructions.length === 0
@@ -165,6 +199,9 @@ export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
+  delegationBatchSummaryEnabled = false,
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, hasBrowserTools) : undefined;
+  return hasT3Mcp
+    ? orchestrationInstructions(hasDeviceTools, hasBrowserTools, delegationBatchSummaryEnabled)
+    : undefined;
 }

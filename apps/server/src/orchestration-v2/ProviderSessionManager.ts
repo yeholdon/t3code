@@ -565,6 +565,12 @@ export const layerWithOptions = (
             Effect.map((settings) => settings.agentFeedback.mode),
             Effect.orElseSucceed(() => "off" as const),
           );
+      const delegationBatchSummaryEnabled = Option.isNone(serverSettings)
+        ? Effect.succeed(false)
+        : serverSettings.value.getSettings.pipe(
+            Effect.map((settings) => settings.delegationBatchSummaryEnabled),
+            Effect.orElseSucceed(() => false),
+          );
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings))
@@ -3114,8 +3120,17 @@ export const layerWithOptions = (
             ),
           startTurn: (input) =>
             busyTurn(input, () =>
-              agentFeedbackMode.pipe(
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+              Effect.all({
+                agentFeedback: agentFeedbackMode,
+                delegationBatchSummaryEnabled,
+              }).pipe(
+                Effect.flatMap(({ agentFeedback, delegationBatchSummaryEnabled }) =>
+                  runtime.startTurn({
+                    ...input,
+                    agentFeedback,
+                    delegationBatchSummaryEnabled,
+                  }),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),

@@ -3,8 +3,10 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  T3_CODE_HIERARCHICAL_ORCHESTRATION_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -124,5 +126,25 @@ describe("T3 device instructions", () => {
     assert.include(withProxy, "including `delegate_task`");
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
+  });
+
+  it("injects hierarchical child-session reuse and batch dispatch guidance only when enabled", () => {
+    const disabledSections = t3CodeOrchestrationSections(true, false);
+    assert.isFalse(disabledSections.some((section) => section.includes("t3_batch_dispatch")));
+
+    const enabledSections = t3CodeOrchestrationSections(true, true);
+    assert.isTrue(enabledSections.some((section) => section.includes("t3_child_sessions_list")));
+    assert.isTrue(enabledSections.some((section) => section.includes("t3_batch_dispatch")));
+    assert.isTrue(enabledSections.some((section) => section.includes("human_takeover")));
+    // Codex silently truncates additionalContext entries over 4,000 bytes.
+    for (const section of enabledSections) {
+      assert.isAtMost(Buffer.byteLength(section, "utf8"), 4_000);
+    }
+
+    assert.include(
+      t3OrchestrationSystemPrompt(true, false, false, true),
+      T3_CODE_HIERARCHICAL_ORCHESTRATION_INSTRUCTIONS,
+    );
+    assert.notInclude(t3OrchestrationSystemPrompt(true, false, false, false), "t3_batch_dispatch");
   });
 });

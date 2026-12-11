@@ -1,6 +1,10 @@
 import {
+  OrchestratorMcpBatchDispatchInput,
+  OrchestratorMcpBatchDispatchResult,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpChildSessionsListInput,
+  OrchestratorMcpChildSessionsListResult,
   OrchestrationV2StopWorkflowInput,
   OrchestratorMcpEnvironmentLinkInput,
   OrchestratorMcpEnvironmentLinkResult,
@@ -101,6 +105,35 @@ const DelegateTaskTool = Tool.make("delegate_task", {
   dependencies,
 })
   .annotate(Tool.Title, "Delegate a child task")
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ChildSessionsListTool = Tool.make("t3_child_sessions_list", {
+  description:
+    "List existing child subagent sessions under this parent thread with lightweight context profiles (title, role, brief, latest summary, scope paths, keywords, branch/worktree, and state: idle, working, human_takeover, blocked, failed). Use before `t3_batch_dispatch` to decide which idle child sessions to reuse.",
+  parameters: OrchestratorMcpChildSessionsListInput,
+  success: OrchestratorMcpChildSessionsListResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "List child subagent sessions")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const BatchDispatchTool = Tool.make("t3_batch_dispatch", {
+  description:
+    "Dispatch multiple subtasks asynchronously under one shared `batchId` (default `completionWake:'batch_all_terminal'`). Each item can reuse an idle matching child session (`mode:'auto'` or `mode:'reuse'` with `reuseChildThreadId`, preserving its context) or create a new child (`mode:'new'`). Never preempts children under `human_takeover`. Returns immediately; end your turn or do unrelated work and wait for the batch completion wake.",
+  parameters: OrchestratorMcpBatchDispatchInput,
+  success: OrchestratorMcpBatchDispatchResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Batch dispatch child tasks")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
@@ -400,6 +433,8 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
   DelegateTaskTool,
+  ChildSessionsListTool,
+  BatchDispatchTool,
   TaskStatusTool,
   TaskCancelTool,
   WorkflowStopTool,

@@ -1121,6 +1121,152 @@ export const OrchestratorMcpDeleteScheduledTaskResult = Schema.Struct({
 export type OrchestratorMcpDeleteScheduledTaskResult =
   typeof OrchestratorMcpDeleteScheduledTaskResult.Type;
 
+export const ORCHESTRATOR_MCP_BATCH_RUNNING_NEXT =
+  "Batch tasks are running asynchronously. Do not wait or poll them. End your turn now or continue unrelated work; completion will wake this thread once all tasks in the batch finish.";
+
+export const OrchestratorMcpChildSessionState = Schema.Literals([
+  "idle",
+  "working",
+  "human_takeover",
+  "blocked",
+  "failed",
+]);
+export type OrchestratorMcpChildSessionState = typeof OrchestratorMcpChildSessionState.Type;
+
+export const OrchestratorMcpChildContextProfile = Schema.Struct({
+  childThreadId: ThreadId,
+  link: Schema.optional(Schema.String),
+  title: Schema.String,
+  role: Schema.NullOr(OrchestratorMcpTaskRole),
+  state: OrchestratorMcpChildSessionState,
+  reusable: Schema.Boolean,
+  humanTakeover: Schema.Boolean,
+  humanTakeoverAt: Schema.NullOr(IsoDateTime),
+  latestTaskId: Schema.NullOr(NodeId),
+  latestBatchId: Schema.NullOr(TrimmedNonEmptyString),
+  taskCount: NonNegativeInt,
+  initialBrief: Schema.NullOr(Schema.String),
+  latestSummary: Schema.NullOr(Schema.String),
+  scopePaths: Schema.Array(Schema.String),
+  keywords: Schema.Array(Schema.String),
+  providerInstanceId: ProviderInstanceId,
+  model: Schema.NullOr(Schema.String),
+  branch: Schema.NullOr(GitRefName),
+  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  lastActiveAt: IsoDateTime,
+});
+export type OrchestratorMcpChildContextProfile = typeof OrchestratorMcpChildContextProfile.Type;
+
+export const OrchestratorMcpChildSessionsListInput = Schema.Struct({
+  includeArchived: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Include archived child threads. Default: false.",
+    }),
+  ),
+  reusableOnly: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "When true, return only idle, non-taken-over child sessions eligible for automatic reuse.",
+    }),
+  ),
+  limit: Schema.optional(clampedPositiveInt(100)),
+});
+export type OrchestratorMcpChildSessionsListInput =
+  typeof OrchestratorMcpChildSessionsListInput.Type;
+
+export const OrchestratorMcpChildSessionsListResult = Schema.Struct({
+  parentThreadId: ThreadId,
+  children: Schema.Array(OrchestratorMcpChildContextProfile),
+});
+export type OrchestratorMcpChildSessionsListResult =
+  typeof OrchestratorMcpChildSessionsListResult.Type;
+
+export const OrchestratorMcpBatchDispatchMode = Schema.Literals(["auto", "reuse", "new"]);
+export type OrchestratorMcpBatchDispatchMode = typeof OrchestratorMcpBatchDispatchMode.Type;
+
+export const OrchestratorMcpBatchDispatchItem = Schema.Struct({
+  task: OrchestratorMcpPrompt,
+  title: Schema.optional(OrchestratorMcpTitle),
+  role: Schema.optional(OrchestratorMcpTaskRole),
+  mode: Schema.optional(
+    OrchestratorMcpBatchDispatchMode.annotate({
+      description:
+        "'auto' (default): reuse a matching idle child session when relevant, else create new. 'reuse': continue an existing idle child session (requires `reuseChildThreadId` or a match). 'new': always create a fresh child session.",
+    }),
+  ),
+  reuseChildThreadId: Schema.optional(
+    ThreadId.annotate({
+      description:
+        "Existing child thread id under this parent to continue with its preserved context. Ignored when `mode:'new'`.",
+    }),
+  ),
+  fallbackToNew: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "When a requested `reuseChildThreadId` is busy or under human takeover, create a new child instead of rejecting. Default: true for `mode:'auto'`, false for `mode:'reuse'`.",
+    }),
+  ),
+  target: Schema.optional(
+    Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
+  ),
+  isolation: Schema.optional(
+    Schema.Literals(["shared", "worktree"]).annotate({
+      description:
+        "'shared' (default): parent checkout. 'worktree': separate checkout per newly created child.",
+    }),
+  ),
+  runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
+  interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+});
+export type OrchestratorMcpBatchDispatchItem = typeof OrchestratorMcpBatchDispatchItem.Type;
+
+export const OrchestratorMcpBatchDispatchInput = Schema.Struct({
+  items: Schema.Array(OrchestratorMcpBatchDispatchItem).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(20),
+  ),
+  batchId: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Optional batch identifier grouping every task in this call. Defaults to a generated id.",
+    }),
+  ),
+  completionWake: Schema.optional(
+    Schema.Literals(["batch_all_terminal", "always"]).annotate({
+      description:
+        "Async wake policy. Default 'batch_all_terminal': wake once when all tasks in this batch reach terminal states.",
+    }),
+  ),
+  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+});
+export type OrchestratorMcpBatchDispatchInput = typeof OrchestratorMcpBatchDispatchInput.Type;
+
+export const OrchestratorMcpBatchDispatchItemResult = Schema.Struct({
+  index: NonNegativeInt,
+  action: Schema.Literals(["reused", "created", "rejected"]),
+  taskId: Schema.NullOr(NodeId),
+  childThreadId: Schema.NullOr(ThreadId),
+  link: Schema.optional(Schema.String),
+  childRunId: Schema.NullOr(RunId),
+  status: Schema.NullOr(OrchestratorMcpDelegatedTaskStatus),
+  requestedReuseChildThreadId: Schema.optional(ThreadId),
+  reason: Schema.optional(Schema.String),
+});
+export type OrchestratorMcpBatchDispatchItemResult =
+  typeof OrchestratorMcpBatchDispatchItemResult.Type;
+
+export const OrchestratorMcpBatchDispatchResult = Schema.Struct({
+  batchId: TrimmedNonEmptyString,
+  completionWake: Schema.Literals(["batch_all_terminal", "always"]),
+  dispatchedCount: NonNegativeInt,
+  reusedCount: NonNegativeInt,
+  createdCount: NonNegativeInt,
+  rejectedCount: NonNegativeInt,
+  items: Schema.Array(OrchestratorMcpBatchDispatchItemResult),
+  next: Schema.optional(OrchestratorMcpRunningTaskNext),
+});
+export type OrchestratorMcpBatchDispatchResult = typeof OrchestratorMcpBatchDispatchResult.Type;
+
 export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFailure>()(
   "OrchestratorMcpFailure",
   {

@@ -2691,6 +2691,295 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect(
+    "listChildSessions derives profiles and batchDispatch mixes reuse + create while rejecting human_takeover",
+    () =>
+      Effect.gen(function* () {
+        const now = DateTime.makeUnsafe("2026-12-10T12:00:00.000Z");
+        const idleChildId = ThreadId.make("thread:mcp-child-idle");
+        const takeoverChildId = ThreadId.make("thread:mcp-child-takeover");
+        const busyChildId = ThreadId.make("thread:mcp-child-busy");
+        const newChildId = ThreadId.make("thread:mcp-child-new");
+        const newTaskId = NodeId.make("node:mcp-task-new");
+        const reusedTaskId = NodeId.make("node:mcp-task-reused");
+        const sentRequests = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        const dispatchedCommands = yield* Ref.make<ReadonlyArray<unknown>>([]);
+
+        const makeSubTask = (
+          id: string,
+          targetChildId: ThreadId,
+          overrides: Readonly<Record<string, unknown>> = {},
+        ) => ({
+          id: NodeId.make(id),
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          providerThreadId: null,
+          childThreadId: targetChildId,
+          nativeTaskRef: null,
+          prompt: "Work on apps/server/src/auth/jwt.ts",
+          title: "Auth worker",
+          role: "implementation",
+          model: "gpt-5.4",
+          completionWake: "batch_all_terminal",
+          batchId: "batch:prev",
+          status: "completed",
+          result: "Updated apps/server/src/auth/jwt.ts",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          ...overrides,
+        });
+
+        const idleTask = makeSubTask("node:mcp-sub-idle", idleChildId);
+        const takeoverTask = makeSubTask("node:mcp-sub-takeover", takeoverChildId, {
+          title: "Taken over worker",
+          prompt: "Work on apps/web/src/components/Sidebar.tsx",
+          result: "Taken over by user directly in child thread.",
+          takenOverAt: now,
+        });
+        const busyTask = makeSubTask("node:mcp-sub-busy", busyChildId, {
+          title: "Busy worker",
+          status: "running",
+          result: null,
+          completedAt: null,
+        });
+        const createdTask = makeSubTask(newTaskId, newChildId, {
+          title: "New worker",
+          status: "running",
+          result: null,
+          completedAt: null,
+        });
+
+        const makeChildRecord = (
+          id: ThreadId,
+          title: string,
+          runStatus: string,
+          humanTakeoverAt: DateTime.Utc | null = null,
+        ): OrchestrationV2ThreadProjection =>
+          ({
+            thread: {
+              id,
+              projectId,
+              title,
+              providerInstanceId: codexInstanceId,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "main",
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: parentThreadId,
+                parentThreadId,
+                relationshipToParent: "subagent",
+              },
+              forkedFrom: { type: "node", nodeId: NodeId.make(`node:seed:${id}`) },
+              createdBy: "agent",
+              creationSource: "mcp",
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              humanTakeoverAt,
+              deletedAt: null,
+            },
+            runs: [
+              {
+                id: RunId.make(`run:${id}:1`),
+                threadId: id,
+                ordinal: 1,
+                status: runStatus,
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                providerInstanceId: codexInstanceId,
+                providerThreadId: null,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: runStatus === "completed" ? now : null,
+              },
+            ],
+            messages: [],
+            turnItems: [],
+            runtimeRequests: [],
+            subagents: [],
+            contextTransfers: [],
+            providerThreads: [],
+            providerTurns: [],
+          }) as unknown as OrchestrationV2ThreadProjection;
+
+        const childRecords = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+          [idleChildId, makeChildRecord(idleChildId, "Auth worker", "completed")],
+          [
+            takeoverChildId,
+            makeChildRecord(takeoverChildId, "Taken over worker", "completed", now),
+          ],
+          [busyChildId, makeChildRecord(busyChildId, "Busy worker", "running")],
+          [newChildId, makeChildRecord(newChildId, "New worker", "running")],
+        ]);
+        const parentTasks = yield* Ref.make<ReadonlyArray<unknown>>([
+          idleTask,
+          takeoverTask,
+          busyTask,
+        ]);
+
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            getThreadRecords: (threadId) =>
+              threadId === parentThreadId
+                ? Ref.get(parentTasks).pipe(Effect.map((tasks) => parentProjection(tasks)))
+                : Effect.succeed(childRecords.get(threadId) ?? childProjection),
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            assertProviderInstanceEnabled: () => Effect.void,
+            sendToThread: (input) =>
+              Ref.update(sentRequests, (list) => [...list, input]).pipe(
+                Effect.as({
+                  dispatch: { sequence: 2, storedEvents: [] },
+                  message: { id: input.messageId },
+                  run: {
+                    id: RunId.make("run:reused:2"),
+                    status: "running",
+                    delegatedTaskId: reusedTaskId,
+                  },
+                  turnItem: null,
+                  delivery: "started",
+                } as never),
+              ),
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                yield* Ref.update(dispatchedCommands, (list) => [...list, command]);
+                yield* Ref.update(parentTasks, (tasks) => [...tasks, createdTask]);
+                return {
+                  sequence: 3,
+                  storedEvents: [
+                    {
+                      sequence: 3,
+                      commandId: null,
+                      event: { type: "subagent.updated", payload: createdTask },
+                    },
+                  ],
+                } as never;
+              }),
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          ServerSettings.layerTest({ delegationBatchSummaryEnabled: true }),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          const listed = yield* service.listChildSessions(scope, {});
+          assert.equal(listed.parentThreadId, parentThreadId);
+          assert.equal(listed.children.length, 3);
+          const byId = new Map(listed.children.map((child) => [child.childThreadId, child]));
+          assert.equal(byId.get(idleChildId)?.state, "idle");
+          assert.equal(byId.get(idleChildId)?.reusable, true);
+          assert.equal(byId.get(takeoverChildId)?.state, "human_takeover");
+          assert.equal(byId.get(takeoverChildId)?.reusable, false);
+          assert.equal(byId.get(busyChildId)?.state, "working");
+          assert.equal(byId.get(busyChildId)?.reusable, false);
+
+          const reusableOnly = yield* service.listChildSessions(scope, { reusableOnly: true });
+          assert.deepEqual(
+            reusableOnly.children.map((child) => child.childThreadId),
+            [idleChildId],
+          );
+
+          const batchResult = yield* service.batchDispatch(scope, {
+            batchId: "batch:mixed-1",
+            clientRequestId: "batch-mixed-1",
+            items: [
+              {
+                task: "Add refresh token rotation in apps/server/src/auth/jwt.ts",
+                title: "Auth refresh",
+                role: "implementation",
+                mode: "auto",
+              },
+              {
+                task: "Investigate metrics exporter",
+                title: "Metrics research",
+                role: "research",
+                mode: "new",
+              },
+              {
+                task: "Adjust sidebar header",
+                mode: "reuse",
+                reuseChildThreadId: takeoverChildId,
+              },
+              {
+                task: "Follow up on busy worker",
+                mode: "reuse",
+                reuseChildThreadId: busyChildId,
+              },
+            ],
+          });
+
+          assert.equal(batchResult.batchId, "batch:mixed-1");
+          assert.equal(batchResult.completionWake, "batch_all_terminal");
+          assert.equal(batchResult.reusedCount, 1);
+          assert.equal(batchResult.createdCount, 1);
+          assert.equal(batchResult.rejectedCount, 2);
+          assert.equal(batchResult.dispatchedCount, 2);
+          assert.isDefined(batchResult.next);
+
+          assert.equal(batchResult.items[0]?.action, "reused");
+          assert.equal(batchResult.items[0]?.childThreadId, idleChildId);
+          assert.equal(batchResult.items[0]?.taskId, reusedTaskId);
+
+          assert.equal(batchResult.items[1]?.action, "created");
+          assert.equal(batchResult.items[1]?.childThreadId, newChildId);
+          assert.equal(batchResult.items[1]?.taskId, newTaskId);
+
+          assert.equal(batchResult.items[2]?.action, "rejected");
+          assert.include(batchResult.items[2]?.reason ?? "", "human takeover");
+
+          assert.equal(batchResult.items[3]?.action, "rejected");
+          assert.include(batchResult.items[3]?.reason ?? "", "busy");
+
+          const sent = yield* Ref.get(sentRequests);
+          assert.equal(sent.length, 1);
+          const sentInput = sent[0] as {
+            readonly threadId: ThreadId;
+            readonly delegatedBatchId?: string;
+            readonly delegatedCompletionWake?: string;
+          };
+          assert.equal(sentInput.threadId, idleChildId);
+          assert.equal(sentInput.delegatedBatchId, "batch:mixed-1");
+          assert.equal(sentInput.delegatedCompletionWake, "batch_all_terminal");
+
+          const dispatched = yield* Ref.get(dispatchedCommands);
+          assert.equal(dispatched.length, 1);
+          const createCommand = dispatched[0] as {
+            readonly batchId?: string;
+            readonly completionWake?: string;
+            readonly role?: string;
+          };
+          assert.equal(createCommand.batchId, "batch:mixed-1");
+          assert.equal(createCommand.completionWake, "batch_all_terminal");
+          assert.equal(createCommand.role, "research");
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }),
+  );
+
   it.effect.each(["async", "wait"] as const)(
     "prepares a delegated child whose %s caller goes away after its run commits",
     (mode) =>

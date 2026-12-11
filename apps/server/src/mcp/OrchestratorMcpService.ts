@@ -7,6 +7,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  ORCHESTRATOR_MCP_BATCH_RUNNING_NEXT,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
   type OrchestrationV2ForceStopThreadResult,
@@ -17,8 +18,15 @@ import {
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2TurnItem,
   OrchestratorMcpFailure,
+  type OrchestratorMcpBatchDispatchInput,
+  type OrchestratorMcpBatchDispatchItemResult,
+  type OrchestratorMcpBatchDispatchResult,
   type OrchestratorMcpCapabilitiesInput,
   type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpChildContextProfile,
+  type OrchestratorMcpChildSessionsListInput,
+  type OrchestratorMcpChildSessionsListResult,
+  type OrchestratorMcpDelegatedTaskStatus,
   type OrchestratorMcpModelOption,
   type OrchestratorMcpCreateThreadsInput,
   type OrchestratorMcpCreateThreadsResult,
@@ -94,6 +102,11 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import {
+  deriveChildContextProfile,
+  reuseRejectionReason,
+  selectReusableChildProfile,
+} from "../orchestration-v2/childContextProfile.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
@@ -214,6 +227,14 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
   ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
+  readonly listChildSessions: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpChildSessionsListInput,
+  ) => Effect.Effect<OrchestratorMcpChildSessionsListResult, OrchestratorMcpFailure>;
+  readonly batchDispatch: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpBatchDispatchInput,
+  ) => Effect.Effect<OrchestratorMcpBatchDispatchResult, OrchestratorMcpFailure>;
   readonly taskStatus: (
     scope: McpInvocationScope,
     taskId: NodeId,
@@ -2600,7 +2621,78 @@ const make = Effect.gen(function* () {
     return task;
   });
 
-  return OrchestratorMcpService.of({
+  const delegatedStatusForRun = (
+    status: OrchestrationV2Run["status"],
+  ): OrchestratorMcpDelegatedTaskStatus => {
+    switch (status) {
+      case "preparing":
+        return "starting";
+      case "rolled_back":
+        return "cancelled";
+      default:
+        return status;
+    }
+  };
+
+  const loadChildContextProfiles = Effect.fn("OrchestratorMcpService.loadChildContextProfiles")(
+    function* (
+      scope: McpInvocationScope,
+      parentThreadId: ThreadId,
+      options?: { readonly includeArchived?: boolean },
+    ) {
+      const { subagents } = yield* threadManagement
+        .getThreadRecords(parentThreadId, ["subagents"])
+        .pipe(Effect.mapError(threadManagementFailure));
+      const tasksByChildId = new Map<ThreadId, Array<OrchestrationV2Subagent>>();
+      for (const task of subagents) {
+        if (task.origin !== "app_owned" || task.childThreadId === null) continue;
+        const list = tasksByChildId.get(task.childThreadId);
+        if (list === undefined) {
+          tasksByChildId.set(task.childThreadId, [task]);
+        } else {
+          list.push(task);
+        }
+      }
+      const profiles: Array<OrchestratorMcpChildContextProfile> = [];
+      for (const [childThreadId, tasks] of tasksByChildId) {
+        const childRecords = yield* threadManagement
+          .getThreadRecords(childThreadId, ["runs", "messages", "turnItems", "runtimeRequests"])
+          .pipe(Effect.option);
+        if (Option.isNone(childRecords)) continue;
+        const child = childRecords.value;
+        if (child.thread.deletedAt !== null) continue;
+        if (options?.includeArchived !== true && child.thread.archivedAt !== null) continue;
+        if (
+          child.thread.lineage.relationshipToParent !== "subagent" ||
+          child.thread.lineage.parentThreadId !== parentThreadId
+        ) {
+          continue;
+        }
+        profiles.push(
+          deriveChildContextProfile({
+            childThread: child.thread,
+            childRuns: child.runs,
+            childMessages: child.messages,
+            childTurnItems: child.turnItems,
+            childRuntimeRequests: child.runtimeRequests,
+            parentTasks: tasks,
+            link: threadLinkFor(scope, childThreadId, child.thread.title),
+          }),
+        );
+      }
+      profiles.sort((left, right) => {
+        const leftMs = Date.parse(left.lastActiveAt);
+        const rightMs = Date.parse(right.lastActiveAt);
+        if (!Number.isNaN(leftMs) && !Number.isNaN(rightMs) && rightMs !== leftMs) {
+          return rightMs - leftMs;
+        }
+        return left.childThreadId.localeCompare(right.childThreadId);
+      });
+      return profiles;
+    },
+  );
+
+  const service: OrchestratorMcpServiceShape = OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -3267,6 +3359,7 @@ const make = Effect.gen(function* () {
               parentNodeId,
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
+              ...(input.role === undefined ? {} : { role: input.role }),
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,
@@ -3321,6 +3414,212 @@ const make = Effect.gen(function* () {
         }),
       );
     }),
+    listChildSessions: Effect.fn("OrchestratorMcpService.listChildSessions")(
+      function* (callerScope, input) {
+        const { scope, parent } = yield* loadThreadCaller(callerScope, "t3_child_sessions_list");
+        const allProfiles = yield* loadChildContextProfiles(scope, parent.thread.id, {
+          includeArchived: input.includeArchived === true,
+        });
+        const filtered =
+          input.reusableOnly === true
+            ? allProfiles.filter((profile) => profile.reusable)
+            : allProfiles;
+        const limit = input.limit ?? 50;
+        return {
+          parentThreadId: parent.thread.id,
+          children: filtered.slice(0, limit),
+        } satisfies OrchestratorMcpChildSessionsListResult;
+      },
+    ),
+    batchDispatch: Effect.fn("OrchestratorMcpService.batchDispatch")(
+      function* (callerScope, input) {
+        const { scope, parent } = yield* loadThreadCaller(callerScope, "t3_batch_dispatch");
+        const parentRun =
+          ThreadManagementService.latestActiveRun(parent) ??
+          (yield* backgroundSubagentRun(scope, parent.thread.id));
+        if (
+          parentRun === undefined ||
+          parentRun.rootNodeId === null ||
+          parentRun.providerInstanceId !== scope.thread.providerInstanceId
+        ) {
+          return yield* failure(
+            "parent_not_active",
+            "Batch dispatch requires an active run owned by this MCP provider session.",
+          );
+        }
+        const baseKey = yield* requestKey(input.clientRequestId);
+        const batchId = input.batchId ?? `batch:${baseKey}`;
+        const completionWake = input.completionWake ?? "batch_all_terminal";
+        const profiles = yield* loadChildContextProfiles(scope, parent.thread.id, {
+          includeArchived: false,
+        });
+        const profilesById = new Map<ThreadId, OrchestratorMcpChildContextProfile>(
+          profiles.map((profile) => [profile.childThreadId, profile]),
+        );
+        const claimedChildIds = new Set<ThreadId>();
+        const results: Array<OrchestratorMcpBatchDispatchItemResult> = [];
+        let reusedCount = 0;
+        let createdCount = 0;
+        let rejectedCount = 0;
+
+        for (let index = 0; index < input.items.length; index += 1) {
+          const item = input.items[index]!;
+          const mode = item.mode ?? "auto";
+          const fallbackToNew = item.fallbackToNew ?? mode === "auto";
+          const itemKey = `${baseKey}:item:${index}`;
+          const title = firstLineTitle(item.title);
+          let targetProfile: OrchestratorMcpChildContextProfile | null = null;
+          let fallbackReason: string | undefined;
+
+          if (mode !== "new") {
+            if (item.reuseChildThreadId !== undefined) {
+              const candidate = profilesById.get(item.reuseChildThreadId);
+              const rejection = reuseRejectionReason(
+                candidate,
+                item.reuseChildThreadId,
+                claimedChildIds,
+              );
+              if (rejection === null && candidate !== undefined) {
+                targetProfile = candidate;
+              } else if (!fallbackToNew) {
+                rejectedCount += 1;
+                results.push({
+                  index,
+                  action: "rejected",
+                  taskId: null,
+                  childThreadId: item.reuseChildThreadId,
+                  childRunId: null,
+                  status: null,
+                  requestedReuseChildThreadId: item.reuseChildThreadId,
+                  reason: rejection ?? `Child thread ${item.reuseChildThreadId} cannot be reused.`,
+                });
+                continue;
+              } else {
+                fallbackReason = `${rejection ?? `Child thread ${item.reuseChildThreadId} cannot be reused.`} Created a new child session instead.`;
+              }
+            } else {
+              const matched = selectReusableChildProfile(profiles, item, claimedChildIds);
+              if (matched !== null) {
+                targetProfile = matched;
+              } else if (mode === "reuse" && !fallbackToNew) {
+                rejectedCount += 1;
+                results.push({
+                  index,
+                  action: "rejected",
+                  taskId: null,
+                  childThreadId: null,
+                  childRunId: null,
+                  status: null,
+                  reason: "No idle, non-taken-over child session matched this task for reuse.",
+                });
+                continue;
+              } else if (mode === "reuse") {
+                fallbackReason =
+                  "No idle, non-taken-over child session matched this task; created a new child session instead.";
+              }
+            }
+          }
+
+          if (targetProfile !== null) {
+            claimedChildIds.add(targetProfile.childThreadId);
+            const sent = yield* threadManagement
+              .sendToThread({
+                projectId: parent.thread.projectId,
+                commandId: stableCommandId({
+                  scope,
+                  requestKey: itemKey,
+                  operation: "batch-dispatch-reuse",
+                }),
+                threadId: targetProfile.childThreadId,
+                senderThreadId: parent.thread.id,
+                messageId: stableOperationMessageId({
+                  scope,
+                  requestKey: itemKey,
+                  operation: "batch-dispatch-reuse",
+                }),
+                text: taskPrompt({
+                  task: item.task,
+                  ...(item.role === undefined ? {} : { role: item.role }),
+                }),
+                attachments: [],
+                mode: "queue",
+                delegatedBatchId: batchId,
+                delegatedCompletionWake: completionWake,
+                ...(title === undefined ? {} : { delegatedTaskTitle: title }),
+                ...(item.role === undefined ? {} : { delegatedTaskRole: item.role }),
+                createdBy: "agent",
+                creationSource: "mcp",
+              })
+              .pipe(
+                Effect.mapError((error) =>
+                  isThreadManagementError(error)
+                    ? threadManagementFailure(error)
+                    : failure(
+                        "orchestration_error",
+                        `Unable to reuse child thread ${targetProfile.childThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                      ),
+                ),
+              );
+            reusedCount += 1;
+            results.push({
+              index,
+              action: "reused",
+              taskId: sent.run.delegatedTaskId ?? null,
+              childThreadId: targetProfile.childThreadId,
+              link: threadLinkFor(scope, targetProfile.childThreadId, targetProfile.title),
+              childRunId: sent.run.id,
+              status: delegatedStatusForRun(sent.run.status),
+              ...(item.reuseChildThreadId === undefined
+                ? {}
+                : { requestedReuseChildThreadId: item.reuseChildThreadId }),
+            });
+            continue;
+          }
+
+          const created = yield* service.delegateTask(callerScope, {
+            task: item.task,
+            ...(title === undefined ? {} : { title }),
+            ...(item.role === undefined ? {} : { role: item.role }),
+            ...(item.target === undefined ? {} : { target: item.target }),
+            ...(item.isolation === undefined ? {} : { isolation: item.isolation }),
+            ...(item.runtimeMode === undefined ? {} : { runtimeMode: item.runtimeMode }),
+            ...(item.interactionMode === undefined
+              ? {}
+              : { interactionMode: item.interactionMode }),
+            mode: "async",
+            completionWake,
+            batchId,
+            clientRequestId: itemKey,
+          });
+          createdCount += 1;
+          results.push({
+            index,
+            action: "created",
+            taskId: created.taskId,
+            childThreadId: created.childThreadId,
+            ...(created.link === undefined ? {} : { link: created.link }),
+            childRunId: created.childRunId,
+            status: created.status,
+            ...(item.reuseChildThreadId === undefined
+              ? {}
+              : { requestedReuseChildThreadId: item.reuseChildThreadId }),
+            ...(fallbackReason === undefined ? {} : { reason: fallbackReason }),
+          });
+        }
+
+        const dispatchedCount = reusedCount + createdCount;
+        return {
+          batchId,
+          completionWake,
+          dispatchedCount,
+          reusedCount,
+          createdCount,
+          rejectedCount,
+          items: results,
+          ...(dispatchedCount > 0 ? { next: ORCHESTRATOR_MCP_BATCH_RUNNING_NEXT } : {}),
+        } satisfies OrchestratorMcpBatchDispatchResult;
+      },
+    ),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       return yield* readTask(scope, taskId, false, true);
@@ -4250,6 +4549,7 @@ const make = Effect.gen(function* () {
         );
     }),
   });
+  return service;
 });
 
 export const layer: Layer.Layer<
