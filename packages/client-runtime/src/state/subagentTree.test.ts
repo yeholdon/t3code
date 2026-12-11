@@ -20,6 +20,7 @@ import {
   ancestorChainKeys,
   buildSubagentTree,
   buildSubagentTreeByParent,
+  isSubagentHumanTakeover,
   subagentThreadKey,
   summarizeSubagentTreeNodes,
 } from "./subagentTree.ts";
@@ -456,5 +457,27 @@ describe("subagentTree", () => {
     expect(registry.get(atoms.subagentParentKeyByChildAtom)).toBe(parentMapBefore);
 
     registry.dispose();
+  });
+
+  it("identifies human-taken-over subagent shells via humanTakeoverAt", () => {
+    const takenOver = makeShell(localEnvId, "sub-takeover", {
+      lineage: {
+        rootThreadId: ThreadId.make("master"),
+        parentThreadId: ThreadId.make("master"),
+        relationshipToParent: "subagent",
+      },
+      humanTakeoverAt: v2Now,
+    });
+    const normal = makeShell(localEnvId, "sub-normal", {
+      lineage: {
+        rootThreadId: ThreadId.make("master"),
+        parentThreadId: ThreadId.make("master"),
+        relationshipToParent: "subagent",
+      },
+    });
+    expect(isSubagentHumanTakeover(takenOver)).toBe(true);
+    expect(takenOver.humanTakeoverAt).toBe(DateTime.formatIso(v2Now));
+    expect(isSubagentHumanTakeover(normal)).toBe(false);
+    expect(normal.humanTakeoverAt).toBeNull();
   });
 });

@@ -686,6 +686,20 @@ export const setThreadAutoSettle = Effect.fn("EnvironmentCommands.setThreadAutoS
   });
 });
 
+export interface SetThreadHumanTakeoverInput extends ThreadCommandInput {
+  readonly takenOver: boolean;
+}
+export const setThreadHumanTakeover = Effect.fn("EnvironmentCommands.setThreadHumanTakeover")(
+  function* (input: SetThreadHumanTakeoverInput) {
+    return yield* dispatch({
+      type: "thread.human-takeover.set",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      takenOver: input.takenOver,
+    });
+  },
+);
+
 export const reorderPinnedThread = Effect.fn("EnvironmentCommands.reorderPinnedThread")(function* (
   input: ReorderPinnedThreadInput,
 ) {

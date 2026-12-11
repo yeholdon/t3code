@@ -1,13 +1,14 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
+  isSubagentHumanTakeover,
   isSubagentStatusRunning,
   resolveSubagentEffectiveStatus,
   summarizeSubagentTreeNodes,
   type SubagentTreeNode,
 } from "@t3tools/client-runtime/state/subagent-tree";
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon, HandIcon } from "lucide-react";
 import { memo } from "react";
 import { msg, useGT, useMessages } from "gt-react";
 
@@ -19,6 +20,7 @@ export type SubagentVisualStatusKind =
   | "pending_approval"
   | "pending_input"
   | "running"
+  | "human_takeover"
   | "failed"
   | "completed"
   | "cancelled"
@@ -34,6 +36,7 @@ const SUBAGENT_STATUS_DOT_CLASS: Readonly<Record<SubagentVisualStatusKind, strin
   pending_approval: "bg-warning",
   pending_input: "bg-primary",
   running: "bg-info animate-pulse",
+  human_takeover: "bg-warning",
   failed: "bg-error",
   completed: "bg-success",
   cancelled: "bg-muted-foreground/55",
@@ -44,6 +47,7 @@ const SUBAGENT_STATUS_LABEL = {
   pending_approval: msg("Pending approval"),
   pending_input: msg("Awaiting input"),
   running: msg("Running"),
+  human_takeover: msg("Human takeover"),
   failed: msg("Failed"),
   completed: msg("Completed"),
   cancelled: msg("Cancelled"),
@@ -53,7 +57,7 @@ const SUBAGENT_STATUS_LABEL = {
 export function resolveSubagentStatusKind(
   thread: Pick<
     EnvironmentThreadShell,
-    "hasPendingApprovals" | "hasPendingUserInput" | "runtime" | "source"
+    "hasPendingApprovals" | "hasPendingUserInput" | "humanTakeoverAt" | "runtime" | "source"
   >,
 ): SubagentVisualStatusKind {
   const pendingRequest = thread.source.pendingRuntimeRequest;
@@ -71,6 +75,9 @@ export function resolveSubagentStatusKind(
   const effectiveStatus = resolveSubagentEffectiveStatus(thread);
   if (isSubagentStatusRunning(effectiveStatus)) {
     return "running";
+  }
+  if (isSubagentHumanTakeover(thread)) {
+    return "human_takeover";
   }
   if (effectiveStatus === "failed") {
     return "failed";
@@ -91,7 +98,7 @@ export function resolveSubagentStatusKind(
 export function resolveSubagentStatusPresentation(
   thread: Pick<
     EnvironmentThreadShell,
-    "hasPendingApprovals" | "hasPendingUserInput" | "runtime" | "source"
+    "hasPendingApprovals" | "hasPendingUserInput" | "humanTakeoverAt" | "runtime" | "source"
   >,
   resolve?: MessageResolver,
 ): SubagentStatusPresentation {
@@ -134,6 +141,7 @@ function SubagentTreeBranch(props: {
         const isExpanded = hasChildren && !props.collapsedKeys.has(node.key);
         const isActive = props.activeThreadKey === node.key;
         const status = resolveSubagentStatusPresentation(node.thread, messages);
+        const humanTakeover = isSubagentHumanTakeover(node.thread);
         const title = node.thread.title.trim() || gt`Untitled subagent`;
         const threadRef = scopeThreadRef(node.thread.environmentId, node.thread.id);
         const nestedRollup = hasChildren ? summarizeSubagentTreeNodes(node.children) : null;
@@ -143,7 +151,10 @@ function SubagentTreeBranch(props: {
             : nestedRollup.runningCount > 0
               ? `${nestedRollup.runningCount}/${nestedRollup.totalCount}`
               : `${nestedRollup.totalCount}`;
-        const tooltipLabel = `${title} (${status.label})`;
+        const tooltipLabel =
+          humanTakeover && status.kind !== "human_takeover"
+            ? `${title} (${status.label} · ${gt`Human takeover`})`
+            : `${title} (${status.label})`;
 
         return (
           <li key={node.key} role="presentation" className="list-none">
@@ -201,6 +212,15 @@ function SubagentTreeBranch(props: {
                   className={cn("size-1.5 shrink-0 rounded-full", status.dotClassName)}
                 />
                 <span className="min-w-0 flex-1 truncate">{title}</span>
+                {humanTakeover ? (
+                  <span
+                    data-testid="sidebar-subagent-takeover-badge"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning/15 px-1 py-0.5 text-3xs leading-none font-medium text-warning"
+                  >
+                    <HandIcon aria-hidden className="size-2.5" />
+                    <span>{gt`Direct`}</span>
+                  </span>
+                ) : null}
                 {nestedCountLabel !== null ? (
                   <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
                     {nestedCountLabel}

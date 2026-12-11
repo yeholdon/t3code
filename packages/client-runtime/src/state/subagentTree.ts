@@ -74,6 +74,12 @@ export function hasSubagentPendingRequest(
   return request != null && request.kind !== "auth_refresh";
 }
 
+export function isSubagentHumanTakeover(
+  thread: Pick<EnvironmentThreadShell, "humanTakeoverAt" | "source">,
+): boolean {
+  return thread.humanTakeoverAt != null || thread.source.humanTakeoverAt != null;
+}
+
 function resolveSubagentParentKey(
   thread: Pick<EnvironmentThreadShell, "environmentId" | "lineage" | "delegatedFrom">,
 ): string | null {

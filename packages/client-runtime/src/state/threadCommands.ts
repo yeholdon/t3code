@@ -60,6 +60,7 @@ import {
   reorderPinnedThread,
   reorderActiveThread,
   setThreadAutoSettle,
+  setThreadHumanTakeover,
   settleThread,
   snoozeThread,
   startThreadTurn,
@@ -352,6 +353,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     setAutoSettle: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-auto-settle",
       execute: withShellReceipt(setThreadAutoSettle),
+      scheduler,
+      concurrency,
+    }),
+    setHumanTakeover: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:set-human-takeover",
+      execute: withShellReceipt(setThreadHumanTakeover),
       scheduler,
       concurrency,
     }),
@@ -700,6 +707,10 @@ export function createThreadEnvironmentAtoms<R, E>(
     setAutoSettle: optimistic.wrap(commands.setAutoSettle, (thread, input, now) => ({
       ...thread,
       autoSettleDisabledAt: input.enabled ? null : (thread.autoSettleDisabledAt ?? now),
+    })),
+    setHumanTakeover: optimistic.wrap(commands.setHumanTakeover, (thread, input, now) => ({
+      ...thread,
+      humanTakeoverAt: input.takenOver ? (thread.humanTakeoverAt ?? now) : null,
     })),
     pin: optimistic.wrap(commands.pin, (thread, input, now) => ({
       ...thread,

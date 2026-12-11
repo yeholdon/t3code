@@ -351,6 +351,7 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { SubagentTakeoverBanner } from "./chat/SubagentTakeoverBanner";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -613,6 +614,10 @@ export default function ChatView(props: ChatViewProps) {
   const interruptThreadTurn = useOrchestrationCommand(threadEnvironment.interruptTurn, {
     reportFailure: false,
   });
+  const setThreadHumanTakeover = useOrchestrationCommand(threadEnvironment.setHumanTakeover, {
+    reportFailure: true,
+  });
+  const [releasingTakeoverThreadKey, setReleasingTakeoverThreadKey] = useState<string | null>(null);
   const loadEarlierThreadHistory = useAtomCommand(threadEnvironment.loadEarlierHistory, {
     label: "load earlier thread history",
     reportFailure: false,
@@ -3242,6 +3247,26 @@ export default function ChatView(props: ChatViewProps) {
   // A delegated task is a remote thread's subagent.
   const isSubagentThread =
     activeThread?.lineage.relationshipToParent === "subagent" || delegatedFrom !== null;
+  const isSubagentHumanTakeover =
+    isServerThread &&
+    isSubagentThread &&
+    (activeThreadShell?.humanTakeoverAt != null ||
+      serverProjection?.thread.humanTakeoverAt != null);
+  const handleReleaseSubagentTakeover = () => {
+    if (!activeThread || !isServerThread) return;
+    const key = scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id));
+    if (releasingTakeoverThreadKey === key) return;
+    setReleasingTakeoverThreadKey(key);
+    void setThreadHumanTakeover({
+      environmentId: activeThread.environmentId,
+      input: {
+        threadId: activeThread.id,
+        takenOver: false,
+      },
+    }).finally(() => {
+      setReleasingTakeoverThreadKey((current) => (current === key ? null : current));
+    });
+  };
   // Side chats do not nest or start from subagents, and older servers would fork a listed thread.
   const sideChatsOffered =
     !embedded &&
@@ -3936,6 +3961,15 @@ export default function ChatView(props: ChatViewProps) {
             />
           </header>
         )}
+
+        {isSubagentHumanTakeover ? (
+          <SubagentTakeoverBanner
+            parentTitle={parentThreadLink?.title ?? null}
+            onOpenParent={parentThreadLink?.open ?? null}
+            onReleaseTakeover={handleReleaseSubagentTakeover}
+            isReleasing={releasingTakeoverThreadKey === activeThreadKey}
+          />
+        ) : null}
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas

@@ -118,7 +118,7 @@ function SidebarSubagentTreeRow() {
     <SettingsRow
       {...searchableSetting("sidebar-subagent-tree")}
       devicePreference
-      description={gt`Show a collapsible tree of subagents beneath their parent thread in the sidebar, with status indicators and direct navigation to each subagent conversation.`}
+      description={gt`Show a collapsible tree of subagents beneath their parent thread in the sidebar, with live status and direct-takeover badges plus one-click navigation into each subagent conversation.`}
       control={
         <Switch
           checked={settings.sidebarSubagentTreeEnabled}
@@ -142,7 +142,7 @@ function DelegationBatchSummaryRow() {
       serverScoped
       {...searchableSetting("delegation-batch-summary")}
       settingKeys={["delegationBatchSummaryEnabled"]}
-      description={gt`Wait for all async delegated tasks in a batch to finish, then wake the parent thread once with a combined summary. Turn it on for each machine.`}
+      description={gt`Enable hierarchical multi-subagent orchestration: batch non-blocking dispatch with context-aware reuse of idle child sessions, one combined batch summary when all tasks finish, and isolated direct takeover when you message a subagent yourself. Turn it on for each machine.`}
       control={
         <ScopedSwitch
           settingKeys={["delegationBatchSummaryEnabled"]}

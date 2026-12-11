@@ -116,4 +116,26 @@ describe("resolveSubagentStatusPresentation", () => {
       kind: "idle",
     });
   });
+
+  it("shows human_takeover status for directly taken over idle/completed subagents while keeping live running priority", () => {
+    const takenOverIdle = makeSubagentShell({
+      status: "completed",
+      humanTakeoverAt: now,
+    });
+    expect(resolveSubagentStatusPresentation(takenOverIdle)).toMatchObject({
+      kind: "human_takeover",
+      label: "Human takeover",
+      dotClassName: "bg-warning",
+    });
+
+    const takenOverRunning = makeSubagentShell({
+      status: "running",
+      activeRunId: RunId.make("run-1"),
+      humanTakeoverAt: now,
+    });
+    expect(resolveSubagentStatusPresentation(takenOverRunning)).toMatchObject({
+      kind: "running",
+      dotClassName: "bg-info animate-pulse",
+    });
+  });
 });
