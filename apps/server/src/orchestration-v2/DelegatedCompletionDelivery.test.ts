@@ -121,55 +121,63 @@ const layerTestProviderInstanceRegistry = Layer.merge(
   }),
 );
 
-const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer,
-  RuntimeLayer.layerEventSink,
-  ProjectionStore.layer,
-  ThreadCommandExecutor.layer,
-  EffectOutbox.layer,
-).pipe(
-  Layer.provideMerge(Layer.merge(RuntimeLayer.layerProjectService, WorktreeSetupTracker.layer)),
-  Layer.provide(
-    Layer.mock(WorkspacePaths.WorkspacePaths)({
-      normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
-    }),
-  ),
-  Layer.provide(ProviderTurnStartServiceTestkit.layer),
-  Layer.provide(
-    Layer.succeed(ProjectEnrichmentService.ProjectEnrichmentService, {
-      peek: () =>
-        Effect.succeed({
-          repositoryIdentity: null,
-          faviconPath: null,
-          repositoryIdentityResolved: false,
-        }),
-      request: () => Effect.void,
-      readRepositoryIdentity: () => Effect.succeed(null),
-      getAvailable: () =>
-        Effect.succeed({
-          repositoryIdentity: null,
-          faviconPath: null,
-          repositoryIdentityResolved: false,
-        }),
-      invalidate: () => Effect.void,
-      refreshRepositoryIdentity: () => Effect.void,
-      subscribeChanges: Effect.never,
-    }),
-  ),
-  Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(McpProviderSessions.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(layerCheckpointStoreTest),
-  Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
-  Layer.provide(layerTestProviderInstanceRegistry),
-  Layer.provide(layerPlatformTest),
-);
+const makeLayerTest = (delegationBatchSummaryEnabled = false) =>
+  Layer.mergeAll(
+    RuntimeLayer.layer,
+    RuntimeLayer.layerEventSink,
+    ProjectionStore.layer,
+    ThreadCommandExecutor.layer,
+    EffectOutbox.layer,
+  ).pipe(
+    Layer.provideMerge(Layer.merge(RuntimeLayer.layerProjectService, WorktreeSetupTracker.layer)),
+    Layer.provide(
+      Layer.mock(WorkspacePaths.WorkspacePaths)({
+        normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
+      }),
+    ),
+    Layer.provide(ProviderTurnStartServiceTestkit.layer),
+    Layer.provide(
+      Layer.succeed(ProjectEnrichmentService.ProjectEnrichmentService, {
+        peek: () =>
+          Effect.succeed({
+            repositoryIdentity: null,
+            faviconPath: null,
+            repositoryIdentityResolved: false,
+          }),
+        request: () => Effect.void,
+        readRepositoryIdentity: () => Effect.succeed(null),
+        getAvailable: () =>
+          Effect.succeed({
+            repositoryIdentity: null,
+            faviconPath: null,
+            repositoryIdentityResolved: false,
+          }),
+        invalidate: () => Effect.void,
+        refreshRepositoryIdentity: () => Effect.void,
+        subscribeChanges: Effect.never,
+      }),
+    ),
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provide(layerCheckpointStoreTest),
+    Layer.provide(layerServerConfig),
+    Layer.provide(ServerSettings.layerTest({ delegationBatchSummaryEnabled })),
+    Layer.provide(layerTestProviderInstanceRegistry),
+    Layer.provide(layerPlatformTest),
+  );
+
+const layerTest = makeLayerTest(false);
 
 // ProviderContinuationService consumes the orchestrator's continuation queue, as in production.
 const layerContinuationWorkerTest = ProviderContinuationService.layer.pipe(
   Layer.provide(Layer.merge(ProviderContinuationRequests.layer, IdAllocator.layer)),
   Layer.provideMerge(layerTest),
+);
+
+const layerHierarchicalBatchContinuationTest = ProviderContinuationService.layer.pipe(
+  Layer.provide(Layer.merge(ProviderContinuationRequests.layer, IdAllocator.layer)),
+  Layer.provideMerge(makeLayerTest(true)),
 );
 
 const seedParentWithTerminalTask = (input: {
@@ -4692,3 +4700,464 @@ it.layer(layerBatchContinuationTest)("batch_all_terminal delegated completion de
       }),
   );
 });
+
+it.layer(layerHierarchicalBatchContinuationTest)(
+  "Phase 2 & Phase 3: mixed reuse+create batch barrier and human takeover isolation",
+  (it) => {
+    const awaitDelegatedWakeMessage = (threadId: ThreadId, afterSequence: number) =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const stored = yield* sink.stream({ afterSequence, eventType: "message.updated" }).pipe(
+          Stream.filter(
+            (entry) =>
+              entry.event.type === "message.updated" &&
+              entry.event.threadId === threadId &&
+              entry.event.payload.delegatedCompletion !== undefined,
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+        const first = Array.from(stored)[0];
+        assert.isDefined(first);
+        return first!.event.type === "message.updated" ? first!.event.payload : undefined;
+      });
+
+    const finishSpecificRun = Effect.fn(function* (input: {
+      readonly childThreadId: ThreadId;
+      readonly run: OrchestrationV2Run;
+      readonly status: "completed" | "failed" | "interrupted";
+      readonly resultText: string;
+      readonly now: DateTime.Utc;
+    }) {
+      const sink = yield* EventSink.EventSinkV2;
+      const before = yield* sink.latestSequence();
+      const messageId = MessageId.make(`message:finish:${input.run.id}`);
+      const turnItemId = TurnItemId.make(`turn-item:finish:${input.run.id}`);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:msg:${input.run.id}`),
+            type: "message.updated",
+            threadId: input.childThreadId,
+            runId: input.run.id,
+            nodeId: input.run.rootNodeId ?? undefined,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: input.now,
+            payload: {
+              id: messageId,
+              threadId: input.childThreadId,
+              runId: input.run.id,
+              nodeId: input.run.rootNodeId,
+              createdBy: "agent",
+              creationSource: "provider",
+              role: "assistant",
+              text: input.resultText,
+              attachments: [],
+              streaming: false,
+              createdAt: input.now,
+              updatedAt: input.now,
+            },
+          },
+          {
+            id: EventId.make(`event:item:${input.run.id}`),
+            type: "turn-item.updated",
+            threadId: input.childThreadId,
+            runId: input.run.id,
+            nodeId: input.run.rootNodeId ?? undefined,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: input.now,
+            payload: {
+              id: turnItemId,
+              threadId: input.childThreadId,
+              runId: input.run.id,
+              nodeId: input.run.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: input.now,
+              completedAt: input.now,
+              updatedAt: input.now,
+              type: "assistant_message",
+              messageId,
+              text: input.resultText,
+              streaming: false,
+            },
+          },
+          {
+            ...runEvent({
+              threadId: input.childThreadId,
+              runId: input.run.id,
+              ordinal: input.run.ordinal,
+              status: input.status,
+              now: input.now,
+            }),
+            payload: {
+              ...input.run,
+              status: input.status,
+              completedAt: input.now,
+            },
+          },
+        ],
+      });
+      return before;
+    });
+
+    it.effect(
+      "aggregates a mixed batch of one reused child and one new child under a shared batchId",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:batch-mixed-parent");
+          const projectId = ProjectId.make("project:batch-mixed");
+          const run1Id = RunId.make("run:batch-mixed:1");
+          const rootNode1Id = NodeId.make("node:batch-mixed:root:1");
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: run1Id,
+            rootNodeId: rootNode1Id,
+            taskId: NodeId.make("node:batch-mixed:seed"),
+            deliveryState: "acknowledged",
+            parentRunStatus: "running",
+            now,
+          });
+
+          // First round: spawn Child A and finish it so it becomes idle and reusable.
+          const childA = yield* delegateChild({
+            threadId,
+            projectId,
+            runId: run1Id,
+            rootNodeId: rootNode1Id,
+            name: "batch-mixed-a-initial",
+            completionWake: "settled_only",
+            now,
+          });
+          const beforeInitialFinish = yield* finishSpecificRun({
+            childThreadId: childA.childThreadId,
+            run: childA.run,
+            status: "completed",
+            resultText: "Initial auth research done",
+            now,
+          });
+          yield* sink
+            .stream({ afterSequence: beforeInitialFinish, eventType: "subagent.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "subagent.updated" &&
+                  stored.event.payload.id === childA.task.id &&
+                  stored.event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+
+          // Second round (shared batchId): reuse Child A + create new Child B.
+          const sharedBatchId = "batch:mixed-reuse-and-new";
+          const reuseMessageId = MessageId.make("message:batch-mixed-reuse-a");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:batch-mixed-reuse-a"),
+            threadId: childA.childThreadId,
+            senderThreadId: threadId,
+            messageId: reuseMessageId,
+            text: "Follow-up task on reused Child A",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            delegatedBatchId: sharedBatchId,
+            delegatedCompletionWake: "batch_all_terminal",
+            delegatedTaskTitle: "Reused Child A",
+            delegatedTaskRole: "implementation",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const childAReusedRun = (yield* orchestrator.getThreadProjection(
+            childA.childThreadId,
+          )).runs.find((run) => run.userMessageId === reuseMessageId)!;
+          const reusedTaskId = childAReusedRun.delegatedTaskId!;
+          assert.isDefined(reusedTaskId);
+
+          const childB = yield* delegateChild({
+            threadId,
+            projectId,
+            runId: run1Id,
+            rootNodeId: rootNode1Id,
+            name: "batch-mixed-b-new",
+            completionWake: "batch_all_terminal",
+            batchId: sharedBatchId,
+            now,
+          });
+
+          // Parent finishes its active turn and yields control to the user.
+          const parentBeforeFinish = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === run1Id,
+          )!;
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId,
+                  runId: run1Id,
+                  ordinal: parentBeforeFinish.ordinal,
+                  status: "completed",
+                  now,
+                }),
+                payload: { ...parentBeforeFinish, status: "completed", completedAt: now },
+              },
+            ],
+          });
+
+          // Finish reused Child A first -> barrier must hold (no premature wake).
+          const beforeFinishA = yield* finishSpecificRun({
+            childThreadId: childA.childThreadId,
+            run: childAReusedRun,
+            status: "completed",
+            resultText: "Reused Child A finished follow-up",
+            now,
+          });
+          yield* sink.stream({ afterSequence: beforeFinishA, eventType: "subagent.updated" }).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.id === reusedTaskId &&
+                stored.event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).messages.filter(
+              (m) => m.delegatedCompletion !== undefined,
+            ).length,
+            0,
+          );
+
+          // Finish new Child B -> barrier releases once with both tasks.
+          const beforeFinishB = yield* finishSpecificRun({
+            childThreadId: childB.childThreadId,
+            run: childB.run,
+            status: "completed",
+            resultText: "New Child B finished",
+            now,
+          });
+          const wake = yield* awaitDelegatedWakeMessage(threadId, beforeFinishB);
+          assert.isDefined(wake);
+          assert.deepEqual(
+            [...(wake!.delegatedCompletion?.taskIds ?? [])].toSorted(),
+            [reusedTaskId, childB.task.id].toSorted(),
+          );
+          assert.include(wake!.text, "[Batch summary: 2/2 tasks finished (2 completed)]");
+          assert.include(wake!.text, "Reused Child A finished follow-up");
+          assert.include(wake!.text, "New Child B finished");
+        }),
+    );
+
+    it.effect(
+      "marks direct user message on subagent as human takeover, releases pending batch barrier, suppresses later reports, and restores on handback",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:takeover-parent");
+          const projectId = ProjectId.make("project:takeover");
+          const runId = RunId.make("run:takeover:parent");
+          const rootNodeId = NodeId.make("node:takeover:root");
+          const batchId = "batch:takeover-release";
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId,
+            rootNodeId,
+            taskId: NodeId.make("node:takeover:seed"),
+            deliveryState: "acknowledged",
+            parentRunStatus: "running",
+            now,
+          });
+
+          const childA = yield* delegateChild({
+            threadId,
+            projectId,
+            runId,
+            rootNodeId,
+            name: "takeover-child-a",
+            completionWake: "batch_all_terminal",
+            batchId,
+            now,
+          });
+          const childB = yield* delegateChild({
+            threadId,
+            projectId,
+            runId,
+            rootNodeId,
+            name: "takeover-child-b",
+            completionWake: "batch_all_terminal",
+            batchId,
+            now,
+          });
+
+          // Parent finishes its turn.
+          const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === runId,
+          )!;
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId,
+                  runId,
+                  ordinal: parentRun.ordinal,
+                  status: "completed",
+                  now,
+                }),
+                payload: { ...parentRun, status: "completed", completedAt: now },
+              },
+            ],
+          });
+
+          // Child A completes while Child B is still running -> held pending in barrier.
+          const beforeFinishA = yield* finishSpecificRun({
+            childThreadId: childA.childThreadId,
+            run: childA.run,
+            status: "completed",
+            resultText: "Child A completed cleanly",
+            now,
+          });
+          yield* sink.stream({ afterSequence: beforeFinishA, eventType: "subagent.updated" }).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.id === childA.task.id &&
+                stored.event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).messages.filter(
+              (m) => m.delegatedCompletion !== undefined,
+            ).length,
+            0,
+          );
+
+          // User opens Child B directly and sends a message -> triggers human takeover & releases Child A!
+          const childBProviderThreadId = ProviderThreadId.make("provider-thread:takeover-child-b");
+          const parentSeedProviderThread = (yield* orchestrator.getThreadProjection(threadId))
+            .providerThreads[0]!;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("event:takeover-child-b:provider-thread"),
+                type: "provider-thread.updated",
+                threadId: childB.childThreadId,
+                runId: childB.run.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  ...parentSeedProviderThread,
+                  id: childBProviderThreadId,
+                  appThreadId: childB.childThreadId,
+                  updatedAt: now,
+                },
+              },
+              {
+                ...runEvent({
+                  threadId: childB.childThreadId,
+                  runId: childB.run.id,
+                  ordinal: childB.run.ordinal,
+                  status: "running",
+                  now,
+                }),
+                id: EventId.make("event:takeover-child-b:run-provider-thread"),
+                payload: { ...childB.run, providerThreadId: childBProviderThreadId },
+              },
+            ],
+          });
+          const beforeTakeover = yield* sink.latestSequence();
+          const userDirectMessageId = MessageId.make("message:takeover-direct-user");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:takeover-direct-user"),
+            threadId: childB.childThreadId,
+            messageId: userDirectMessageId,
+            text: "Hey, let me debug this directly with you instead.",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // 1) Child B thread & shell are marked with humanTakeoverAt.
+          const childBProjection = yield* orchestrator.getThreadProjection(childB.childThreadId);
+          assert.isNotNull(childBProjection.thread.humanTakeoverAt);
+          const childBShell = yield* orchestrator.getThreadShell(childB.childThreadId);
+          assert.isNotNull(childBShell?.humanTakeoverAt);
+
+          // 2) The user's direct message run must NOT bind a new delegatedTaskId follow-up.
+          const directRun = childBProjection.runs.find(
+            (run) => run.userMessageId === userDirectMessageId,
+          )!;
+          assert.isUndefined(directRun.delegatedTaskId);
+
+          // 3) Child B's original batch task is settled as takenOverAt + disposed.
+          const parentAfterTakeover = yield* orchestrator.getThreadProjection(threadId);
+          const taskBAfter = parentAfterTakeover.subagents.find(
+            (task) => task.id === childB.task.id,
+          )!;
+          assert.isNotNull(taskBAfter.takenOverAt);
+          assert.equal(taskBAfter.completionDelivery?.state, "disposed");
+
+          // 4) Batch barrier immediately released Child A without deadlocking!
+          const batchWake = yield* awaitDelegatedWakeMessage(threadId, beforeTakeover);
+          assert.isDefined(batchWake);
+          assert.deepEqual(batchWake!.delegatedCompletion?.taskIds, [childA.task.id]);
+          assert.include(
+            batchWake!.text,
+            "[Batch summary: 1/1 task finished (1 completed); 1 taken over by user]",
+          );
+          assert.include(batchWake!.text, "Child A completed cleanly");
+
+          // 5) Later completion of Child B's manual conversation must NOT wake the parent again.
+          const wakeCountBeforeManualFinish = (yield* orchestrator.getThreadProjection(
+            threadId,
+          )).messages.filter((m) => m.delegatedCompletion !== undefined).length;
+          yield* finishSpecificRun({
+            childThreadId: childB.childThreadId,
+            run: directRun,
+            status: "completed",
+            resultText: "Private manual debugging result",
+            now,
+          });
+          yield* Effect.yieldNow;
+          const wakeCountAfterManualFinish = (yield* orchestrator.getThreadProjection(
+            threadId,
+          )).messages.filter((m) => m.delegatedCompletion !== undefined).length;
+          assert.equal(wakeCountAfterManualFinish, wakeCountBeforeManualFinish);
+
+          // 6) One-click handback clears humanTakeoverAt and restores reusability.
+          yield* orchestrator.dispatch({
+            type: "thread.human-takeover.set",
+            commandId: CommandId.make("command:takeover-release"),
+            threadId: childB.childThreadId,
+            takenOver: false,
+          });
+          const restoredThread = (yield* orchestrator.getThreadProjection(childB.childThreadId))
+            .thread;
+          assert.isNull(restoredThread.humanTakeoverAt);
+          const restoredShell = yield* orchestrator.getThreadShell(childB.childThreadId);
+          assert.isNull(restoredShell?.humanTakeoverAt);
+        }),
+    );
+  },
+);

@@ -371,4 +371,40 @@ describe("delegatedBatchBarrier", () => {
     assert.isFalse(legacyText.includes("[Batch summary:"));
     assert.include(legacyText, "Legacy result");
   });
+
+  it("releases remaining batch siblings when one sibling is taken over by the user and notes it in summary", () => {
+    const parentRun = makeParentRun({ status: "completed" });
+    const taskA = makeTask("task:batch:a", {
+      batchId: "batch:takeover-release",
+      title: "Backend API",
+      status: "completed",
+      result: "API ready",
+      completionDelivery: { state: "pending", observedByRunId: null },
+    });
+    const taskB = makeTask("task:batch:b", {
+      batchId: "batch:takeover-release",
+      title: "Frontend Polish",
+      status: "interrupted",
+      result: "Taken over by user directly in child thread.",
+      takenOverAt: ts("2026-12-09T10:00:05.000Z"),
+      completionDelivery: { state: "disposed", observedByRunId: null },
+    });
+
+    const decision = evaluateBatchBarrier({
+      parentRun,
+      task: taskA,
+      updatedTask: taskA,
+      siblingTasks: [taskA, taskB],
+    });
+    assert.isTrue(decision.ready);
+    assert.deepEqual(decision.readyTaskIds, [taskA.id]);
+
+    const summary = formatBatchCompletionSummary([taskA.id], [taskA, taskB]);
+    assert.isTrue(
+      summary.startsWith(
+        "[Batch summary: 1/1 task finished (1 completed); 1 taken over by user]\n\n",
+      ),
+    );
+    assert.include(summary, "API ready");
+  });
 });

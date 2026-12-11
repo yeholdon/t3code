@@ -218,8 +218,13 @@ export function formatBatchCompletionSummary(
   let cancelled = 0;
   let interrupted = 0;
 
+  const batchKeys = new Set<string>();
   for (const taskId of taskIds) {
     const task = tasks.find((candidate) => candidate.id === taskId);
+    if (task !== undefined) {
+      const key = batchKeyForTask(task);
+      if (key !== null) batchKeys.add(key);
+    }
     switch (task?.status) {
       case "completed":
         completed += 1;
@@ -238,6 +243,16 @@ export function formatBatchCompletionSummary(
     }
   }
 
+  const taskIdSet = new Set(taskIds);
+  const takenOverCount = tasks.filter(
+    (candidate) =>
+      !taskIdSet.has(candidate.id) &&
+      candidate.origin === "app_owned" &&
+      candidate.completionWake === "batch_all_terminal" &&
+      candidate.takenOverAt != null &&
+      batchKeys.has(batchKeyForTask(candidate) ?? ""),
+  ).length;
+
   const breakdownParts: Array<string> = [];
   if (completed > 0) breakdownParts.push(`${completed} completed`);
   if (failed > 0) breakdownParts.push(`${failed} failed`);
@@ -247,7 +262,8 @@ export function formatBatchCompletionSummary(
   const total = taskIds.length;
   const noun = total === 1 ? "task" : "tasks";
   const breakdown = breakdownParts.length > 0 ? ` (${breakdownParts.join(", ")})` : "";
-  const header = `[Batch summary: ${total}/${total} ${noun} finished${breakdown}]`;
+  const takenOverSuffix = takenOverCount > 0 ? `; ${takenOverCount} taken over by user` : "";
+  const header = `[Batch summary: ${total}/${total} ${noun} finished${breakdown}${takenOverSuffix}]`;
   const body = formatDelegatedTaskEntries(taskIds, tasks, inlineByteBudget);
 
   return body.length === 0 ? header : `${header}\n\n${body}`;

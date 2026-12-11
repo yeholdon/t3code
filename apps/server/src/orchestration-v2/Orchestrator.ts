@@ -726,6 +726,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.snooze":
     case "thread.unsnooze":
     case "thread.auto-settle.set":
+    case "thread.human-takeover.set":
     case "thread.pin":
     case "thread.unpin":
     case "thread.pin.reorder":
@@ -941,6 +942,22 @@ function threadCreateInitialMessage(
     createdBy: command.createdBy,
     creationSource: command.creationSource,
   };
+}
+
+function isDirectUserSubagentMessage(
+  command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+): boolean {
+  return (
+    command.createdBy === "user" &&
+    command.notification === undefined &&
+    command.scheduledTaskId === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined &&
+    command.manualContinuationOfRunId === undefined &&
+    command.delegatedBatchId === undefined &&
+    command.senderThreadId === undefined &&
+    !isCompactionCommandMessage({ role: "user", ...command })
+  );
 }
 
 // Provider wakes can start follow-up work; monitor updates only report progress.
@@ -8614,12 +8631,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             outcome: "updated" as const,
             summary: "Resumed thread",
           };
+    const wakeSubagents =
+      delegatedCompletion !== undefined &&
+      projection.subagents.some(
+        (task) =>
+          delegatedCompletion.taskIds.includes(task.id) &&
+          task.completionWake === "batch_all_terminal",
+      )
+        ? yield* projectionStore
+            .getThreadRecords(command.threadId, ["subagents"], {
+              subagentRunIds: [delegatedCompletion.parentRunId],
+            })
+            .pipe(
+              Effect.map((records) => records.subagents),
+              Effect.orElseSucceed(() => projection.subagents),
+            )
+        : projection.subagents;
     const dispatchText =
       command.manualContinuationOfRunId !== undefined
         ? ""
         : delegatedCompletion === undefined
           ? command.text
-          : delegatedCompletionWakeDetail(delegatedCompletion.taskIds, projection.subagents);
+          : delegatedCompletionWakeDetail(delegatedCompletion.taskIds, wakeSubagents);
     const sourcePlanProjection =
       command.sourcePlanRef === undefined
         ? null
@@ -10910,6 +10943,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeTaskRef: null,
         prompt: command.task,
         title: command.title ?? null,
+        ...(command.role === undefined ? {} : { role: command.role }),
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
@@ -11069,6 +11103,211 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const latestPendingThread = (
+    threadId: ThreadId,
+    fallback: OrchestrationV2AppThread,
+    pending: ReadonlyArray<OrchestrationV2DomainEvent>,
+  ): OrchestrationV2AppThread => {
+    for (let index = pending.length - 1; index >= 0; index -= 1) {
+      const event = pending[index];
+      if (event?.type === "thread.metadata-updated" && event.threadId === threadId) {
+        return event.payload;
+      }
+    }
+    return fallback;
+  };
+
+  /**
+   * Settles any open or pending parent subagent tasks belonging to a child thread that the user
+   * directly took over, marking them `takenOverAt` + `disposed` so parent batch barriers release
+   * cleanly without deadlocking or reporting later manual dialogue back to the parent.
+   */
+  const settleParentTasksForHumanTakeover = Effect.fnUntraced(function* (
+    child: OrchestrationV2AppThread,
+    parentThreadId: ThreadId,
+    command: DispatchCommand,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    now: DateTime.Utc,
+  ) {
+    const parentRecords = yield* projectionStore
+      .getThreadRecords(parentThreadId, ["subagents", "nodes", "turnItems"], {
+        subagentChildThreadIds: [child.id],
+      })
+      .pipe(mapDispatchError(command));
+    const emitEvent = emit(events, command);
+    for (const task of parentRecords.subagents) {
+      if (task.origin !== "app_owned" || task.childThreadId !== child.id) continue;
+      const deliveryState = task.completionDelivery?.state;
+      const alreadySettledDelivery =
+        deliveryState === "disposed" ||
+        deliveryState === "acknowledged" ||
+        deliveryState === "delivered";
+      const isNonTerminal = !isTerminalDelegatedTaskStatus(task.status);
+      if (!isNonTerminal && (alreadySettledDelivery || task.takenOverAt != null)) {
+        continue;
+      }
+      const nextTask: OrchestrationV2Subagent = {
+        ...task,
+        ...(isNonTerminal
+          ? {
+              status: "interrupted" as const,
+              completedAt: now,
+              result: task.result ?? "Taken over by user directly in child thread.",
+            }
+          : {}),
+        takenOverAt: task.takenOverAt ?? now,
+        completionDelivery: { state: "disposed", observedByRunId: null },
+        updatedAt: now,
+      };
+      yield* emitEvent({
+        type: "subagent.updated",
+        threadId: parentThreadId,
+        ...(task.runId === null ? {} : { runId: task.runId }),
+        nodeId: task.id,
+        driver: task.driver,
+        providerInstanceId: task.providerInstanceId,
+        occurredAt: now,
+        payload: nextTask,
+      });
+      if (isNonTerminal) {
+        const parentNode = parentRecords.nodes.find((candidate) => candidate.id === task.id);
+        if (
+          parentNode !== undefined &&
+          parentNode.status !== "rolled_back" &&
+          !isTerminalDelegatedTaskStatus(parentNode.status)
+        ) {
+          yield* emitEvent({
+            type: "node.updated",
+            threadId: parentThreadId,
+            ...(parentNode.runId === null ? {} : { runId: parentNode.runId }),
+            nodeId: parentNode.id,
+            driver: task.driver,
+            occurredAt: now,
+            payload: {
+              ...parentNode,
+              status: "interrupted",
+              completedAt: now,
+            },
+          });
+        }
+        const parentTurnItem = parentRecords.turnItems.find(
+          (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
+        );
+        if (
+          parentTurnItem?.type === "subagent" &&
+          !isTerminalDelegatedTaskStatus(parentTurnItem.status)
+        ) {
+          yield* emitEvent({
+            type: "turn-item.updated",
+            threadId: parentThreadId,
+            ...(parentTurnItem.runId === null ? {} : { runId: parentTurnItem.runId }),
+            ...(parentTurnItem.nodeId === null ? {} : { nodeId: parentTurnItem.nodeId }),
+            driver: task.driver,
+            occurredAt: now,
+            payload: {
+              ...parentTurnItem,
+              status: "interrupted",
+              result: nextTask.result,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        }
+      }
+    }
+  });
+
+  /**
+   * Detects when the user messages a subagent thread directly while hierarchical batch
+   * orchestration is enabled (or the thread is already taken over), marks `humanTakeoverAt`,
+   * and releases any pending parent batch barrier tasks for that child.
+   */
+  const handleSubagentHumanTakeoverOnUserMessage = Effect.fnUntraced(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    if (!isDirectUserSubagentMessage(command)) return false;
+    const pending = yield* Ref.get(events);
+    const storedChild = yield* projectionStore.getThread(command.threadId);
+    const child = latestPendingThread(command.threadId, storedChild, pending);
+    const parentThreadId = child.lineage.parentThreadId;
+    if (
+      child.lineage.relationshipToParent !== "subagent" ||
+      parentThreadId === null ||
+      child.forkedFrom?.type !== "node"
+    ) {
+      return false;
+    }
+    const batchSummaryEnabled = (yield* serverSettings.getSettings.pipe(Effect.orDie))
+      .delegationBatchSummaryEnabled;
+    if (!batchSummaryEnabled && child.humanTakeoverAt == null) {
+      return false;
+    }
+    const now = yield* DateTime.now;
+    if (child.humanTakeoverAt == null) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: child.id,
+        providerInstanceId: child.providerInstanceId,
+        occurredAt: now,
+        payload: { ...child, humanTakeoverAt: now, updatedAt: now },
+      });
+    }
+    yield* settleParentTasksForHumanTakeover(child, parentThreadId, command, events, now);
+    return true;
+  });
+
+  const dispatchThreadHumanTakeoverSet = Effect.fn("orchestrationV2.dispatch.humanTakeoverSet")(
+    function* (
+      command: Extract<OrchestrationV2Command, { readonly type: "thread.human-takeover.set" }>,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const thread = yield* projectionStore
+        .getThread(command.threadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
+      if (thread.deletedAt !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${thread.id} is deleted.`,
+        });
+      }
+      const now = yield* DateTime.now;
+      const nextTakeoverAt = command.takenOver ? (thread.humanTakeoverAt ?? now) : null;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: thread.id,
+        providerInstanceId: thread.providerInstanceId,
+        occurredAt: now,
+        payload: { ...thread, humanTakeoverAt: nextTakeoverAt, updatedAt: now },
+      });
+      if (
+        command.takenOver &&
+        thread.lineage.relationshipToParent === "subagent" &&
+        thread.lineage.parentThreadId !== null &&
+        thread.forkedFrom?.type === "node"
+      ) {
+        yield* settleParentTasksForHumanTakeover(
+          thread,
+          thread.lineage.parentThreadId,
+          command,
+          events,
+          now,
+        );
+      }
+    },
+  );
+
   const recordSubagentFollowup = Effect.fnUntraced(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -11090,7 +11329,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (event.type === "run-attempt.created" && event.payload.runId === message.runId),
     );
     if (!startsAttempt) return;
-    const child = yield* projectionStore.getThread(command.threadId);
+    const storedChild = yield* projectionStore.getThread(command.threadId);
+    const child = latestPendingThread(command.threadId, storedChild, pending);
+    if (child.humanTakeoverAt != null) return;
     const parentThreadId = child.lineage.parentThreadId;
     // Any thread's send, a sibling's included, is work the parent waits on; a run the child
     // queues for itself continues its current task instead.
@@ -11187,8 +11428,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = message.createdAt;
     const adapter = yield* providerAdapters.get(run.providerInstanceId);
     const taskId = idAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
+    const {
+      batchId: _originalBatchId,
+      reusedChild: _originalReusedChild,
+      takenOverAt: _originalTakenOverAt,
+      role: originalRole,
+      ...originalBase
+    } = original;
+    const resolvedRole = command.delegatedTaskRole ?? originalRole;
+    const resolvedTitle = command.delegatedTaskTitle ?? child.title;
     const task: OrchestrationV2Subagent = {
-      ...original,
+      ...originalBase,
       createdBy: command.createdBy,
       driver: adapter.driver,
       id: taskId,
@@ -11199,8 +11449,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       model: run.modelSelection.model,
       modelSelection: run.modelSelection,
       prompt: command.text,
-      title: child.title,
-      completionWake: "always",
+      title: resolvedTitle,
+      ...(resolvedRole === undefined ? {} : { role: resolvedRole }),
+      completionWake: command.delegatedCompletionWake ?? "always",
+      ...(command.delegatedBatchId === undefined
+        ? {}
+        : { batchId: command.delegatedBatchId, reusedChild: true }),
       completionDelivery: { state: "pending", observedByRunId: null },
       status: run.status === "queued" ? (run.queueHeld === true ? "idle" : "pending") : "running",
       progress: undefined,
@@ -16975,7 +17229,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           candidate.origin === "app_owned" &&
           candidate.childThreadId === childThreadId,
       );
-      if (task === undefined) {
+      if (
+        task === undefined ||
+        task.takenOverAt != null ||
+        childControls.thread.humanTakeoverAt != null
+      ) {
         return;
       }
       // A cancelled task's completed run ends it interrupted, as does one whose provider turn its
@@ -17779,6 +18037,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "provider.switch":
         yield* dispatchThreadMutation(command, events, effects);
         break;
+      case "thread.human-takeover.set":
+        yield* dispatchThreadHumanTakeoverSet(command, events);
+        break;
       case "thread.metadata.update": {
         const continuation = metadataUpdateContinuation(command);
         if (continuation !== undefined) {
@@ -17827,7 +18088,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
         cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
-        yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        const takenOver = yield* handleSubagentHumanTakeoverOnUserMessage(dispatched, events).pipe(
+          mapDispatchError(command),
+        );
+        if (!takenOver) {
+          yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        }
         break;
       }
       case "notification.delivery.accept":
@@ -18466,6 +18732,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     if (
+      committed.committed &&
+      (command.type === "message.dispatch" || command.type === "thread.human-takeover.set")
+    ) {
+      const batchesToRelease = new Map<
+        string,
+        {
+          readonly parentThreadId: ThreadId;
+          readonly parentRunId: RunId;
+          readonly batchKey: string | undefined;
+        }
+      >();
+      for (const stored of committed.storedEvents) {
+        if (
+          stored.event.type === "subagent.updated" &&
+          stored.event.payload.origin === "app_owned" &&
+          stored.event.payload.takenOverAt != null &&
+          stored.event.payload.completionWake === "batch_all_terminal" &&
+          stored.event.payload.runId !== null
+        ) {
+          const batchKey = batchKeyForTask(stored.event.payload) ?? undefined;
+          const dedupKey = `${stored.event.payload.threadId}:${stored.event.payload.runId}:${batchKey ?? ""}`;
+          if (!batchesToRelease.has(dedupKey)) {
+            batchesToRelease.set(dedupKey, {
+              parentThreadId: stored.event.payload.threadId,
+              parentRunId: stored.event.payload.runId,
+              batchKey,
+            });
+          }
+        }
+      }
+      for (const release of batchesToRelease.values()) {
+        yield* mapDispatchError(command)(
+          releasePendingBatchDelegatedCompletions(
+            release.parentThreadId,
+            release.parentRunId,
+            release.batchKey,
+          ),
+        );
+      }
+    }
+
+    if (
       (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) ||
       (command.type === "thread.handoff.update" &&
         command.expected === "pending" &&
@@ -18585,8 +18893,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? withSubagentParentLock(message.threadId, dispatch)
           : dispatch,
       );
-    // Answering a message-mode question can also start a follow-up.
-    return yield* command.type === "runtime-request.respond"
+    // Answering a message-mode question can also start a follow-up; human takeover settles parent tasks.
+    return yield* command.type === "runtime-request.respond" ||
+    command.type === "thread.human-takeover.set"
       ? withSubagentParentLock(command.threadId, dispatch)
       : dispatch;
   });
